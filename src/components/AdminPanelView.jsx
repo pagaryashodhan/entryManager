@@ -372,6 +372,7 @@ export default function AdminPanelView() {
             >
               <option value="ALL">All Formats</option>
               <option value="AADHAAR_VCARD">Aadhaar App vCard</option>
+              <option value="MANUAL_ENTRY">Manual Entry</option>
               <option value="SECURE_QR">Secure QR (V1–V4)</option>
               <option value="LEGACY_XML">Legacy XML</option>
               <option value="JSON_VC">JSON VC</option>

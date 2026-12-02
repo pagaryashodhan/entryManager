@@ -34,6 +34,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ rawPayload, scanSource, allowDuplicate }),
     }),
+  saveManualEntry: ({ name, phone, email, allowDuplicate = false }) =>
+    request('/api/scans/manual', {
+      method: 'POST',
+      body: JSON.stringify({ name, phone, email, allowDuplicate }),
+    }),
   verifyContact: (id, { mobile, email }) =>
     request(`/api/scans/${id}/verify-contact`, {
       method: 'POST',

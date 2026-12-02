@@ -275,6 +275,91 @@ app.post('/api/scans', async (req, res) => {
   }
 });
 
+app.post('/api/scans/manual', async (req, res) => {
+  try {
+    const { name, phone, email = '', allowDuplicate = false } = req.body || {};
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+    const cleanEmail = typeof email === 'string' ? email.trim() : '';
+
+    if (!cleanName || cleanName.length < 2) {
+      return res.status(400).json({ error: 'Full name is mandatory (at least 2 characters).' });
+    }
+
+    const phoneDigits = cleanPhone.replace(/\D/g, '');
+    if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+      return res.status(400).json({ error: 'A valid phone number (at least 10 digits) is mandatory.' });
+    }
+
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid email address or leave it blank.' });
+    }
+
+    const rawPayload = JSON.stringify({
+      type: 'MANUAL_ENTRY',
+      name: cleanName,
+      phone: cleanPhone,
+      email: cleanEmail || null,
+    });
+    const rawPayloadHash = crypto.createHash('sha256').update(rawPayload).digest('hex');
+
+    if (!allowDuplicate) {
+      const existing = await findRecordByPayloadHash(rawPayloadHash);
+      if (existing) {
+        return res.status(200).json({
+          duplicate: true,
+          message: 'An entry with these exact details already exists in the database.',
+          record: sanitizePublicRecord(existing),
+        });
+      }
+    }
+
+    const saved = await insertAadhaarRecord({
+      qr_format: 'MANUAL_ENTRY',
+      version: 'MANUAL',
+      reference_id: null,
+      aadhaar_last4: null,
+      name: cleanName,
+      dob: null,
+      yob: null,
+      gender: null,
+      care_of: null,
+      house: null,
+      street: null,
+      landmark: null,
+      locality: null,
+      vtc: null,
+      post_office: null,
+      sub_district: null,
+      district: null,
+      state: null,
+      pincode: null,
+      full_address: null,
+      email_mobile_indicator: (cleanEmail ? 1 : 0) + 2,
+      email: cleanEmail || null,
+      phone: cleanPhone,
+      email_hash: null,
+      mobile_hash: null,
+      photo_data_url: null,
+      signature_present: false,
+      signature_hex_preview: null,
+      raw_payload: rawPayload,
+      raw_payload_hash: rawPayloadHash,
+      scan_source: 'MANUAL_ENTRY',
+      verification_status: 'PENDING',
+      notes: null,
+    });
+
+    res.status(201).json({
+      duplicate: false,
+      message: 'Visitor details saved successfully.',
+      record: sanitizePublicRecord(saved),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Failed to save manual entry' });
+  }
+});
+
 app.post('/api/scans/:id/verify-contact', async (req, res) => {
   try {
     const id = Number(req.params.id);

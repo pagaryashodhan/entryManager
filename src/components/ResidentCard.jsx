@@ -176,11 +176,15 @@ export default function ResidentCard({ record, showContactVerifier = false }) {
           </div>
         </div>
         <div>
-          <div className="detail-key">Cryptographic Metadata</div>
+          <div className="detail-key">Verification Metadata</div>
           <div className="detail-val" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
-            <span className={`badge ${record.signature_present ? 'badge-success' : 'badge-neutral'}`}>
-              {record.signature_present ? '2048-bit Sig Present' : 'No Signature'}
-            </span>
+            {record.qr_format === 'MANUAL_ENTRY' ? (
+              <span className="badge badge-neutral">Manual Entry (No QR)</span>
+            ) : (
+              <span className={`badge ${record.signature_present ? 'badge-success' : 'badge-neutral'}`}>
+                {record.signature_present ? '2048-bit Sig Present' : 'No Signature'}
+              </span>
+            )}
             {record.has_mobile_hash && (
               <span className="badge badge-primary">
                 <Smartphone size={11} /> Mobile Hash

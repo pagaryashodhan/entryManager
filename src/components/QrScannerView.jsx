@@ -3,14 +3,12 @@ import { Html5Qrcode } from 'html5-qrcode';
 import {
   Camera,
   Upload,
-  FileCode2,
+  UserPlus,
   StopCircle,
   Play,
   QrCode,
-  Sparkles,
   CheckCircle2,
   AlertCircle,
-  Download,
   RefreshCw,
   X,
   Copy,
@@ -99,10 +97,13 @@ export default function QrScannerView() {
   const [scanning, setScanning] = useState(false);
   const [cameraError, setCameraError] = useState('');
 
-  const [manualText, setManualText] = useState('');
-  const [samples, setSamples] = useState([]);
-  const [dragging, setDragging] = useState(false);
+  // Manual entry state (no QR available)
+  const [manualName, setManualName] = useState('');
+  const [manualPhone, setManualPhone] = useState('');
+  const [manualEmail, setManualEmail] = useState('');
+  const [lastManualEntry, setLastManualEntry] = useState(null);
 
+  const [dragging, setDragging] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [error, setError] = useState('');
   const [statusNotice, setStatusNotice] = useState(null);
@@ -114,13 +115,6 @@ export default function QrScannerView() {
   const scannerRef = useRef(null);
   const fileScannerRef = useRef(null);
   const fileInputRef = useRef(null);
-
-  useEffect(() => {
-    api
-      .getSamples()
-      .then((res) => setSamples(res.samples || []))
-      .catch(() => {});
-  }, []);
 
   useEffect(() => {
     if (mode !== 'camera') {
@@ -141,7 +135,7 @@ export default function QrScannerView() {
         }
       })
       .catch(() => {
-        // Ignore pre-permission enumeration failure; startCamera will request permission via facingMode
+        // Pre-permission enumeration may fail on mobile; startCamera uses facingMode
       });
 
     return () => {
@@ -199,7 +193,7 @@ export default function QrScannerView() {
       setScanning(false);
       setCameraError(
         err?.message ||
-          'Unable to start camera stream. Allow camera permissions or use Upload Screenshot.'
+          'Unable to start camera stream. Allow camera permissions, upload a screenshot, or use Manual Entry.'
       );
     }
   }
@@ -209,6 +203,7 @@ export default function QrScannerView() {
     setError('');
     setStatusNotice(null);
     setLastRawPayload(rawPayload);
+    setLastManualEntry(null);
     setCopied(false);
 
     try {
@@ -219,6 +214,7 @@ export default function QrScannerView() {
           type: 'warning',
           text: `${res.message} Record #${res.record.id} loaded below.`,
           canForceSave: true,
+          kind: 'qr',
           scanSource,
         });
       } else {
@@ -230,6 +226,63 @@ export default function QrScannerView() {
       setShowResultPopup(true);
     } catch (err) {
       setError(err.message || 'Failed to decode Aadhaar QR payload');
+      setShowResultPopup(false);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function handleManualSubmit(e, overridePayload = null, allowDuplicate = false) {
+    if (e) e.preventDefault();
+    const payload = overridePayload || {
+      name: manualName.trim(),
+      phone: manualPhone.trim(),
+      email: manualEmail.trim(),
+    };
+
+    if (!payload.name || payload.name.length < 2) {
+      setError('Full Name is mandatory.');
+      return;
+    }
+    const phoneDigits = payload.phone.replace(/\D/g, '');
+    if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+      setError('Please enter a valid mandatory Phone Number (10–15 digits).');
+      return;
+    }
+    if (payload.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(payload.email)) {
+      setError('Please enter a valid Email Address or leave it blank.');
+      return;
+    }
+
+    setProcessing(true);
+    setError('');
+    setStatusNotice(null);
+    setLastRawPayload('');
+    setLastManualEntry(payload);
+    setCopied(false);
+
+    try {
+      const res = await api.saveManualEntry({ ...payload, allowDuplicate });
+      setLastRecord(res.record);
+      if (res.duplicate) {
+        setStatusNotice({
+          type: 'warning',
+          text: `${res.message} Record #${res.record.id} loaded below.`,
+          canForceSave: true,
+          kind: 'manual',
+        });
+      } else {
+        setStatusNotice({
+          type: 'success',
+          text: `${res.message} Saved as Record #${res.record.id}.`,
+        });
+        setManualName('');
+        setManualPhone('');
+        setManualEmail('');
+      }
+      setShowResultPopup(true);
+    } catch (err) {
+      setError(err.message || 'Failed to save visitor details');
       setShowResultPopup(false);
     } finally {
       setProcessing(false);
@@ -271,7 +324,7 @@ export default function QrScannerView() {
       setProcessing(false);
       setError(
         err?.message ||
-          'Could not read a QR code from this image. Try cropping closely around the QR code with good contrast.'
+          'Could not read a QR code from this image. Try cropping closely around the QR code or use Manual Entry.'
       );
     }
   }
@@ -301,13 +354,13 @@ export default function QrScannerView() {
 
   return (
     <div className="scanner-shell">
-      {/* Scanner Card (automatically hidden when scanned result popup is open) */}
+      {/* Scanner / Manual Entry Card (hidden when result popup is open) */}
       <div className="card" style={{ display: isPopupVisible ? 'none' : 'block' }}>
         <div className="card-header">
           <h2 className="card-title">
-            <QrCode size={18} color="var(--primary)" /> Scan Aadhaar QR Code
+            <QrCode size={18} color="var(--primary)" /> Check-In &amp; QR Scan
           </h2>
-          <span className="badge badge-neutral">vCard · Secure · XML</span>
+          <span className="badge badge-neutral">QR Scan · Manual Entry</span>
         </div>
 
         <div className="card-body">
@@ -315,23 +368,32 @@ export default function QrScannerView() {
             <button
               type="button"
               className={`mode-btn ${mode === 'camera' ? 'active' : ''}`}
-              onClick={() => setMode('camera')}
+              onClick={() => {
+                setError('');
+                setMode('camera');
+              }}
             >
               <Camera size={16} /> Live Camera
             </button>
             <button
               type="button"
               className={`mode-btn ${mode === 'upload' ? 'active' : ''}`}
-              onClick={() => setMode('upload')}
+              onClick={() => {
+                setError('');
+                setMode('upload');
+              }}
             >
-              <Upload size={16} /> Upload Screenshot
+              <Upload size={16} /> Upload QR
             </button>
             <button
               type="button"
               className={`mode-btn ${mode === 'manual' ? 'active' : ''}`}
-              onClick={() => setMode('manual')}
+              onClick={() => {
+                setError('');
+                setMode('manual');
+              }}
             >
-              <FileCode2 size={16} /> Paste / Samples
+              <UserPlus size={16} /> Manual Entry
             </button>
           </div>
 
@@ -372,7 +434,7 @@ export default function QrScannerView() {
                       Ready to scan Aadhaar QR
                     </div>
                     <div style={{ fontSize: 13, marginTop: 6, color: '#94a3b8' }}>
-                      Tap Start Camera and point at the QR code in the Aadhaar / mAadhaar app.
+                      Don&apos;t have a QR code? Switch to <strong>Manual Entry</strong> above.
                     </div>
                   </div>
                 )}
@@ -429,12 +491,10 @@ export default function QrScannerView() {
               >
                 <Upload size={34} color="var(--primary)" style={{ marginBottom: 10 }} />
                 <div style={{ fontWeight: 600, fontSize: 15 }}>
-                  {processing
-                    ? 'Decoding QR image...'
-                    : 'Tap to upload Aadhaar QR screenshot'}
+                  {processing ? 'Decoding QR image...' : 'Tap to upload Aadhaar QR screenshot'}
                 </div>
                 <div style={{ fontSize: 13, color: 'var(--text-light)', marginTop: 6 }}>
-                  Supports PNG, JPG, WebP screenshots from mAadhaar / Aadhaar app or cropped e-Aadhaar
+                  Supports PNG, JPG, WebP screenshots from the Aadhaar / mAadhaar app
                 </div>
                 <input
                   ref={fileInputRef}
@@ -453,73 +513,72 @@ export default function QrScannerView() {
           )}
 
           {mode === 'manual' && (
-            <div>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleDecodedPayload(manualText, 'MANUAL_PASTE');
-                }}
-              >
-                <label className="field-label">
-                  Raw QR Payload (Aadhaar App vCard / Secure BigInt / XML / JSON)
-                </label>
-                <textarea
-                  className="textarea mono"
-                  rows={5}
-                  placeholder="Paste the raw string decoded from an Aadhaar QR code..."
-                  value={manualText}
-                  onChange={(e) => setManualText(e.target.value)}
-                />
-                <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    style={{ width: '100%' }}
-                    disabled={processing || !manualText.trim()}
-                  >
-                    <Sparkles size={16} /> {processing ? 'Decoding...' : 'Decode & Save to Database'}
-                  </button>
-                </div>
-              </form>
+            <form
+              onSubmit={(e) => handleManualSubmit(e)}
+              style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+            >
+              <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                Don&apos;t have an Aadhaar QR right now? Enter your details below.
+              </div>
 
-              {samples.length > 0 && (
-                <div style={{ marginTop: 22, paddingTop: 18, borderTop: '1px solid var(--border)' }}>
-                  <div className="field-label">Test With Synthetic Sample Aadhaar QRs</div>
-                  <div className="sample-grid">
-                    {samples.map((s) => (
-                      <div key={s.id} className="sample-card">
-                        <div style={{ fontWeight: 600, fontSize: 13 }}>{s.label}</div>
-                        <div style={{ fontSize: 12, color: 'var(--text-light)' }}>{s.description}</div>
-                        {s.qrImageDataUrl && (
-                          <img src={s.qrImageDataUrl} alt={s.label} className="sample-qr-thumb" />
-                        )}
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            style={{ flex: 1 }}
-                            disabled={processing}
-                            onClick={() => handleDecodedPayload(s.payload, 'SAMPLE')}
-                          >
-                            Scan &amp; Save
-                          </button>
-                          {s.qrImageDataUrl && (
-                            <a
-                              href={s.qrImageDataUrl}
-                              download={`${s.id}.png`}
-                              className="btn btn-secondary btn-sm"
-                              title="Download QR PNG to test Upload Screenshot"
-                            >
-                              <Download size={14} />
-                            </a>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
+              <div>
+                <label className="field-label" htmlFor="manual-name">
+                  Full Name <span style={{ color: 'var(--danger)' }}>*</span>
+                </label>
+                <input
+                  id="manual-name"
+                  type="text"
+                  className="input"
+                  autoComplete="name"
+                  placeholder="Enter full name"
+                  value={manualName}
+                  onChange={(e) => setManualName(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="field-label" htmlFor="manual-phone">
+                  Phone Number <span style={{ color: 'var(--danger)' }}>*</span>
+                </label>
+                <input
+                  id="manual-phone"
+                  type="tel"
+                  inputMode="tel"
+                  className="input"
+                  autoComplete="tel"
+                  placeholder="e.g. 9876543210"
+                  value={manualPhone}
+                  onChange={(e) => setManualPhone(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="field-label" htmlFor="manual-email">
+                  Email Address <span style={{ fontWeight: 400, textTransform: 'none' }}>(Optional)</span>
+                </label>
+                <input
+                  id="manual-email"
+                  type="email"
+                  inputMode="email"
+                  className="input"
+                  autoComplete="email"
+                  placeholder="name@example.com"
+                  value={manualEmail}
+                  onChange={(e) => setManualEmail(e.target.value)}
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="btn btn-primary"
+                style={{ width: '100%', minHeight: 46, marginTop: 4 }}
+                disabled={processing}
+              >
+                <UserPlus size={16} /> {processing ? 'Saving...' : 'Save Details'}
+              </button>
+            </form>
           )}
         </div>
       </div>
@@ -529,10 +588,10 @@ export default function QrScannerView() {
         <div className="last-scan-banner">
           <div style={{ minWidth: 0 }}>
             <div style={{ fontSize: 12, color: 'var(--text-light)', fontWeight: 600 }}>
-              LAST SCANNED RECORD #{lastRecord.id}
+              LAST SAVED RECORD #{lastRecord.id}
             </div>
             <div style={{ fontWeight: 600, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {lastRecord.name || lastRecord.phone || 'Decoded Resident'}
+              {lastRecord.name || lastRecord.phone || 'Saved Entry'}
             </div>
           </div>
           <button
@@ -545,13 +604,16 @@ export default function QrScannerView() {
         </div>
       )}
 
-      {/* Scanned Result Popup Card (shown immediately after scan while scanner hides) */}
+      {/* Result Popup Card (shown immediately after scan/entry while scanner hides) */}
       {isPopupVisible && (
-        <div className="scan-popup-wrap" role="dialog" aria-modal="true" aria-label="Scanned Aadhaar Details">
+        <div className="scan-popup-wrap" role="dialog" aria-modal="true" aria-label="Saved Resident Details">
           <div className="scan-popup-card">
             <div className="card-header">
               <h2 className="card-title">
-                <CheckCircle2 size={18} color="var(--success)" /> Scanned Aadhaar Details
+                <CheckCircle2 size={18} color="var(--success)" />{' '}
+                {lastRecord.qr_format === 'MANUAL_ENTRY'
+                  ? 'Saved Entry Details'
+                  : 'Scanned Aadhaar Details'}
               </h2>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <span className="mono" style={{ fontSize: 12, color: 'var(--text-light)' }}>
@@ -574,16 +636,20 @@ export default function QrScannerView() {
                   <CheckCircle2 size={18} style={{ flexShrink: 0, marginTop: 1 }} />
                   <div style={{ flex: 1 }}>
                     <div>{statusNotice.text}</div>
-                    {statusNotice.canForceSave && lastRawPayload && (
+                    {statusNotice.canForceSave && (
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
                         style={{ marginTop: 8 }}
-                        onClick={() =>
-                          handleDecodedPayload(lastRawPayload, statusNotice.scanSource, true)
-                        }
+                        onClick={() => {
+                          if (statusNotice.kind === 'manual' && lastManualEntry) {
+                            handleManualSubmit(null, lastManualEntry, true);
+                          } else if (lastRawPayload) {
+                            handleDecodedPayload(lastRawPayload, statusNotice.scanSource, true);
+                          }
+                        }}
                       >
-                        <RefreshCw size={13} /> Save New Scan Entry Anyway
+                        <RefreshCw size={13} /> Save New Entry Anyway
                       </button>
                     )}
                   </div>
@@ -601,11 +667,7 @@ export default function QrScannerView() {
               >
                 Close
               </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={handleCopyDetails}
-              >
+              <button type="button" className="btn btn-secondary" onClick={handleCopyDetails}>
                 {copied ? <Check size={16} /> : <Copy size={16} />}
                 {copied ? 'Copied!' : 'Copy Details'}
               </button>
@@ -615,7 +677,8 @@ export default function QrScannerView() {
                 style={{ flex: 1 }}
                 onClick={handleScanAnother}
               >
-                <QrCode size={16} /> Scan Another QR
+                <QrCode size={16} />{' '}
+                {mode === 'manual' ? 'Add Another Entry' : 'Scan Another QR'}
               </button>
             </div>
           </div>
