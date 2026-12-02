@@ -210,9 +210,10 @@ export default function AdminPanelView() {
               <input
                 type="text"
                 className="input"
+                autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="admin"
+                placeholder="Enter admin username"
                 required
               />
             </div>
@@ -221,6 +222,7 @@ export default function AdminPanelView() {
               <input
                 type="password"
                 className="input"
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Enter password"
@@ -231,36 +233,6 @@ export default function AdminPanelView() {
               {loggingIn ? 'Signing in...' : 'Sign In to Admin Panel'}
             </button>
           </form>
-
-          <div
-            style={{
-              marginTop: 18,
-              padding: '12px 14px',
-              background: 'var(--surface-subtle)',
-              border: '1px solid var(--border)',
-              borderRadius: 'var(--radius-sm)',
-              fontSize: 12,
-              color: 'var(--text-muted)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-            }}
-          >
-            <div>
-              Default local login: <code className="mono">admin</code> / <code className="mono">admin123</code>
-            </div>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => {
-                setUsername('admin');
-                setPassword('admin123');
-              }}
-            >
-              Fill
-            </button>
-          </div>
         </div>
       </div>
     );

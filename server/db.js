@@ -133,10 +133,22 @@ function applySchemaAndSeed(db) {
     }
 
     const existing = db.prepare('SELECT id FROM admins WHERE username = ?').get(username);
+    const hasCustomEnvPass = Boolean(rawPass && rawPass.length >= 4);
     if (!existing) {
       db.prepare(
         'INSERT INTO admins (username, password_hash, full_name, created_at) VALUES (?, ?, ?, ?)'
       ).run(username, hashPassword(password), 'System Administrator', new Date().toISOString());
+    } else if (hasCustomEnvPass) {
+      db.prepare('UPDATE admins SET password_hash = ? WHERE id = ?').run(
+        hashPassword(password),
+        existing.id
+      );
+    }
+
+    if (process.env.NODE_ENV === 'production' && (!rawUser || !rawPass)) {
+      console.warn(
+        'SECURITY WARNING: ADMIN_USER or ADMIN_PASSWORD is not set in environment variables.'
+      );
     }
   } catch (err) {
     console.warn('Admin seeding warning (server will continue):', err?.message || err);

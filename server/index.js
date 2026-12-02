@@ -28,8 +28,44 @@ const app = express();
 const COOKIE_NAME = 'aadhaar_admin_token';
 
 app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  if (req.path.startsWith('/api') || req.path.startsWith('/admin')) {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  }
+  next();
+});
 app.use(express.json({ limit: '5mb' }));
 app.use(cookieParser());
+
+const loginAttempts = new Map();
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const MAX_LOGIN_ATTEMPTS = 8;
+
+function checkLoginRateLimit(ip) {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    return { allowed: true };
+  }
+  if (entry.count >= MAX_LOGIN_ATTEMPTS) {
+    return { allowed: false, retryAfterSec: Math.ceil((entry.resetAt - now) / 1000) };
+  }
+  return { allowed: true };
+}
+
+function recordFailedLogin(ip) {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
 
 // Health check responds immediately
 app.get('/api/health', (_req, res) => {
@@ -120,17 +156,28 @@ function computeUidaiHash(value, lastDigit) {
 
 // Auth routes
 app.post('/api/auth/login', (req, res) => {
+  const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+  const rateCheck = checkLoginRateLimit(clientIp);
+  if (!rateCheck.allowed) {
+    return res
+      .status(429)
+      .json({ error: `Too many login attempts. Try again in ${rateCheck.retryAfterSec}s.` });
+  }
+
   const { username, password } = req.body || {};
   if (!username || !password) {
     return res.status(400).json({ error: 'Username and password are required' });
   }
   const session = authenticateAdmin(String(username).trim(), String(password));
   if (!session) {
+    recordFailedLogin(clientIp);
     return res.status(401).json({ error: 'Invalid username or password' });
   }
+  loginAttempts.delete(clientIp);
   res.cookie(COOKIE_NAME, session.token, {
     httpOnly: true,
     sameSite: 'lax',
+    secure: Boolean(req.secure),
     maxAge: 7 * 24 * 60 * 60 * 1000,
     path: '/',
   });

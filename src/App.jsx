@@ -1,10 +1,32 @@
-import React, { useState } from 'react';
-import { QrCode, ShieldCheck, LayoutDashboard } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { QrCode, ShieldCheck, ArrowLeft } from 'lucide-react';
 import QrScannerView from './components/QrScannerView';
 import AdminPanelView from './components/AdminPanelView';
 
+const ADMIN_PATH = (import.meta.env.VITE_ADMIN_PATH || '/admin').replace(/\/+$/, '') || '/admin';
+
+function isAdminRoute(pathname) {
+  const normalized = (pathname || '/').replace(/\/+$/, '') || '/';
+  return normalized === ADMIN_PATH;
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState('scanner'); // 'scanner' | 'admin'
+  const [pathname, setPathname] = useState(() => window.location.pathname);
+
+  useEffect(() => {
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  function navigateTo(nextPath) {
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+      setPathname(nextPath);
+    }
+  }
+
+  const onAdminPage = isAdminRoute(pathname);
 
   return (
     <div>
@@ -16,31 +38,30 @@ export default function App() {
             </div>
             <div>
               <h1 className="brand-title">AadhaarScan Portal</h1>
-              <p className="brand-sub">Secure QR Decoder, SQLite Storage &amp; Admin Console</p>
+              <p className="brand-sub">
+                {onAdminPage ? 'Restricted Administration Console' : 'Secure Aadhaar QR Verification'}
+              </p>
             </div>
           </div>
 
-          <nav className="nav-tabs" aria-label="Main navigation">
+          {onAdminPage ? (
             <button
               type="button"
-              className={`nav-tab ${activeTab === 'scanner' ? 'active' : ''}`}
-              onClick={() => setActiveTab('scanner')}
+              className="btn btn-secondary btn-sm"
+              onClick={() => navigateTo('/')}
             >
-              <QrCode size={16} /> QR Scanner
+              <ArrowLeft size={15} /> Back to Scanner
             </button>
-            <button
-              type="button"
-              className={`nav-tab ${activeTab === 'admin' ? 'active' : ''}`}
-              onClick={() => setActiveTab('admin')}
-            >
-              <LayoutDashboard size={16} /> Admin Panel
-            </button>
-          </nav>
+          ) : (
+            <span className="badge badge-primary" style={{ alignSelf: 'flex-start' }}>
+              <QrCode size={13} /> Scanner Active
+            </span>
+          )}
         </div>
       </header>
 
       <main className="container">
-        {activeTab === 'scanner' ? <QrScannerView /> : <AdminPanelView />}
+        {onAdminPage ? <AdminPanelView /> : <QrScannerView />}
       </main>
     </div>
   );

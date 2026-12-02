@@ -30,4 +30,10 @@ For development (Express backend + Vite hot reload):
 npm run dev
 ```
 
-Open `http://localhost:5000` (or `http://localhost:5173` in dev mode). Default Admin Panel credentials: `admin` / `admin123` (override via `ADMIN_USER` and `ADMIN_PASSWORD` environment variables).
+Open `http://localhost:5000` (or `http://localhost:5173` in dev mode) for the public QR Scanner.
+
+The Admin Panel is **hidden from the homepage** and accessible directly at `/admin` (or a custom route set via `VITE_ADMIN_PATH` at build time, e.g. `VITE_ADMIN_PATH=/secure-console`).
+
+Set strong Admin credentials in your production environment variables:
+- `ADMIN_USER` (defaults to `admin` locally if unset)
+- `ADMIN_PASSWORD` (defaults to `admin123` locally if unset)
