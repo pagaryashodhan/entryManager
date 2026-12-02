@@ -34,6 +34,11 @@ Open `http://localhost:5000` (or `http://localhost:5173` in dev mode) for the pu
 
 The Admin Panel is **hidden from the homepage** and accessible directly at `/admin` (or a custom route set via `VITE_ADMIN_PATH` at build time, e.g. `VITE_ADMIN_PATH=/secure-console`).
 
-Set strong Admin credentials in your production environment variables:
+Set strong Admin credentials and MySQL connection details in your production environment variables:
+- `MYSQL_HOST` (`srv947.hstgr.io`)
+- `MYSQL_PORT` (`3306`)
+- `MYSQL_DATABASE` (`u774300461_entryManager`)
+- `MYSQL_USER` (`u774300461_entryManager`)
+- `MYSQL_PASSWORD` (your Hostinger MySQL password; falls back to local SQLite if unset)
 - `ADMIN_USER` (defaults to `admin` locally if unset)
 - `ADMIN_PASSWORD` (defaults to `admin123` locally if unset)

@@ -20,10 +20,10 @@ function resolveWritableDbPath() {
       // Try next directory
     }
   }
-  return null; // In-memory fallback
+  return null;
 }
 
-const SCHEMA_SQL = `
+const SQLITE_SCHEMA_SQL = `
   PRAGMA foreign_keys = ON;
 
   CREATE TABLE IF NOT EXISTS admins (
@@ -87,8 +87,70 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_records_name ON aadhaar_records(name);
 `;
 
-let dbInstance = null;
+const MYSQL_TABLES = [
+  `CREATE TABLE IF NOT EXISTS admins (
+    id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    username VARCHAR(100) NOT NULL UNIQUE,
+    password_hash VARCHAR(255) NOT NULL,
+    full_name VARCHAR(255) NOT NULL,
+    created_at VARCHAR(40) NOT NULL
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  `CREATE TABLE IF NOT EXISTS sessions (
+    token VARCHAR(128) NOT NULL PRIMARY KEY,
+    admin_id INT UNSIGNED NOT NULL,
+    expires_at VARCHAR(40) NOT NULL,
+    created_at VARCHAR(40) NOT NULL,
+    CONSTRAINT fk_sessions_admin FOREIGN KEY (admin_id) REFERENCES admins(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  `CREATE TABLE IF NOT EXISTS aadhaar_records (
+    id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    qr_format VARCHAR(50) NOT NULL,
+    version VARCHAR(32) NULL,
+    reference_id VARCHAR(128) NULL,
+    aadhaar_last4 VARCHAR(8) NULL,
+    name VARCHAR(255) NULL,
+    dob VARCHAR(32) NULL,
+    yob VARCHAR(16) NULL,
+    gender VARCHAR(16) NULL,
+    care_of VARCHAR(255) NULL,
+    house VARCHAR(255) NULL,
+    street VARCHAR(255) NULL,
+    landmark VARCHAR(255) NULL,
+    locality VARCHAR(255) NULL,
+    vtc VARCHAR(255) NULL,
+    post_office VARCHAR(255) NULL,
+    sub_district VARCHAR(255) NULL,
+    district VARCHAR(255) NULL,
+    state VARCHAR(128) NULL,
+    pincode VARCHAR(16) NULL,
+    full_address TEXT NULL,
+    email_mobile_indicator TINYINT DEFAULT 0,
+    email VARCHAR(255) NULL,
+    phone VARCHAR(64) NULL,
+    email_hash VARCHAR(128) NULL,
+    mobile_hash VARCHAR(128) NULL,
+    photo_data_url MEDIUMTEXT NULL,
+    signature_present TINYINT(1) DEFAULT 0,
+    signature_hex_preview VARCHAR(128) NULL,
+    raw_payload MEDIUMTEXT NOT NULL,
+    raw_payload_hash CHAR(64) NOT NULL,
+    scan_source VARCHAR(32) NOT NULL DEFAULT 'CAMERA',
+    verification_status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+    notes TEXT NULL,
+    scanned_at VARCHAR(40) NOT NULL,
+    updated_at VARCHAR(40) NOT NULL,
+    INDEX idx_records_scanned_at (scanned_at),
+    INDEX idx_records_status (verification_status),
+    INDEX idx_records_hash (raw_payload_hash),
+    INDEX idx_records_name (name)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+];
+
+let adapter = null;
 let initPromise = null;
+let dbErrorMessage = null;
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -104,19 +166,7 @@ function verifyPassword(password, storedHash) {
   return crypto.timingSafeEqual(derived, keyBuf);
 }
 
-function applySchemaAndSeed(db) {
-  db.exec(SCHEMA_SQL);
-
-  const existingCols = new Set(
-    db.prepare('PRAGMA table_info(aadhaar_records)').all().map((c) => c.name)
-  );
-  if (!existingCols.has('email')) {
-    db.exec('ALTER TABLE aadhaar_records ADD COLUMN email TEXT');
-  }
-  if (!existingCols.has('phone')) {
-    db.exec('ALTER TABLE aadhaar_records ADD COLUMN phone TEXT');
-  }
-
+async function seedDefaultAdmin(db) {
   try {
     const rawUser = typeof process.env.ADMIN_USER === 'string' ? process.env.ADMIN_USER.trim() : '';
     const rawPass =
@@ -132,17 +182,18 @@ function applySchemaAndSeed(db) {
       console.warn('Invalid or short ADMIN_PASSWORD provided; falling back to default admin password.');
     }
 
-    const existing = db.prepare('SELECT id FROM admins WHERE username = ?').get(username);
+    const existing = await db.queryOne('SELECT id FROM admins WHERE username = ?', [username]);
     const hasCustomEnvPass = Boolean(rawPass && rawPass.length >= 4);
     if (!existing) {
-      db.prepare(
-        'INSERT INTO admins (username, password_hash, full_name, created_at) VALUES (?, ?, ?, ?)'
-      ).run(username, hashPassword(password), 'System Administrator', new Date().toISOString());
-    } else if (hasCustomEnvPass) {
-      db.prepare('UPDATE admins SET password_hash = ? WHERE id = ?').run(
-        hashPassword(password),
-        existing.id
+      await db.execute(
+        'INSERT INTO admins (username, password_hash, full_name, created_at) VALUES (?, ?, ?, ?)',
+        [username, hashPassword(password), 'System Administrator', new Date().toISOString()]
       );
+    } else if (hasCustomEnvPass) {
+      await db.execute('UPDATE admins SET password_hash = ? WHERE id = ?', [
+        hashPassword(password),
+        existing.id,
+      ]);
     }
 
     if (process.env.NODE_ENV === 'production' && (!rawUser || !rawPass)) {
@@ -155,17 +206,111 @@ function applySchemaAndSeed(db) {
   }
 }
 
-async function openDatabase() {
+function getMysqlConfig() {
+  const url = process.env.MYSQL_URL || process.env.DATABASE_URL;
+  if (url && url.startsWith('mysql://')) {
+    return { uri: url };
+  }
+
+  const password = process.env.MYSQL_PASSWORD ?? process.env.DB_PASSWORD;
+  if (password === undefined || password === '') {
+    return null;
+  }
+
+  return {
+    host: process.env.MYSQL_HOST || process.env.DB_HOST || 'srv947.hstgr.io',
+    port: Number(process.env.MYSQL_PORT || process.env.DB_PORT) || 3306,
+    database: process.env.MYSQL_DATABASE || process.env.DB_NAME || 'u774300461_entryManager',
+    user: process.env.MYSQL_USER || process.env.DB_USER || 'u774300461_entryManager',
+    password,
+    waitForConnections: true,
+    connectionLimit: 5,
+    queueLimit: 0,
+    enableKeepAlive: true,
+    connectTimeout: 10000,
+    charset: 'utf8mb4',
+  };
+}
+
+async function openMysqlAdapter(cfg) {
+  const mysql = require('mysql2/promise');
+  const pool = cfg.uri ? mysql.createPool(cfg.uri) : mysql.createPool(cfg);
+
+  // Verify connectivity
+  await pool.query('SELECT 1');
+
+  for (const ddl of MYSQL_TABLES) {
+    await pool.query(ddl);
+  }
+
+  const dbAdapter = {
+    engine: 'mysql',
+    async queryOne(sql, params = []) {
+      const clean = params.map((v) => (v === undefined ? null : v));
+      const [rows] = await pool.query(sql, clean);
+      return rows[0];
+    },
+    async queryAll(sql, params = []) {
+      const clean = params.map((v) => (v === undefined ? null : v));
+      const [rows] = await pool.query(sql, clean);
+      return rows;
+    },
+    async execute(sql, params = []) {
+      const clean = params.map((v) => (v === undefined ? null : v));
+      const [result] = await pool.query(sql, clean);
+      return {
+        insertId: result.insertId || 0,
+        affectedRows: result.affectedRows || 0,
+      };
+    },
+  };
+
+  await seedDefaultAdmin(dbAdapter);
+  console.log(
+    `Connected to MySQL database (${cfg.database || 'uri'}@${cfg.host || 'host'})`
+  );
+  return dbAdapter;
+}
+
+function wrapSqliteSync(syncDb) {
+  return {
+    engine: 'sqlite',
+    async queryOne(sql, params = []) {
+      const clean = params.map((v) => (v === undefined ? null : v));
+      return syncDb.prepare(sql).get(...clean);
+    },
+    async queryAll(sql, params = []) {
+      const clean = params.map((v) => (v === undefined ? null : v));
+      return syncDb.prepare(sql).all(...clean);
+    },
+    async execute(sql, params = []) {
+      const clean = params.map((v) => (v === undefined ? null : v));
+      const res = syncDb.prepare(sql).run(...clean);
+      return {
+        insertId: res.lastInsertRowid || 0,
+        affectedRows: res.changes || 0,
+      };
+    },
+  };
+}
+
+async function openSqliteAdapter() {
   const dbPath = resolveWritableDbPath();
 
-  // Attempt built-in node:sqlite first
   if (dbPath) {
     try {
       const sqliteMod = require('node:sqlite');
       if (sqliteMod?.DatabaseSync) {
         const nativeDb = new sqliteMod.DatabaseSync(dbPath);
-        applySchemaAndSeed(nativeDb);
-        return nativeDb;
+        nativeDb.exec(SQLITE_SCHEMA_SQL);
+        const cols = new Set(
+          nativeDb.prepare('PRAGMA table_info(aadhaar_records)').all().map((c) => c.name)
+        );
+        if (!cols.has('email')) nativeDb.exec('ALTER TABLE aadhaar_records ADD COLUMN email TEXT');
+        if (!cols.has('phone')) nativeDb.exec('ALTER TABLE aadhaar_records ADD COLUMN phone TEXT');
+        const dbAdapter = wrapSqliteSync(nativeDb);
+        await seedDefaultAdmin(dbAdapter);
+        return dbAdapter;
       }
     } catch {
       // Fall back to sql.js WASM SQLite
@@ -190,11 +335,11 @@ async function openDatabase() {
       const data = sqlDb.export();
       fs.writeFileSync(dbPath, Buffer.from(data));
     } catch {
-      // Continue in memory if disk write fails
+      // Continue in memory
     }
   };
 
-  const wrapped = {
+  const syncWrapper = {
     exec(sql) {
       sqlDb.run(sql);
       persist();
@@ -244,16 +389,41 @@ async function openDatabase() {
     },
   };
 
-  applySchemaAndSeed(wrapped);
-  return wrapped;
+  syncWrapper.exec(SQLITE_SCHEMA_SQL);
+  const cols = new Set(
+    syncWrapper.prepare('PRAGMA table_info(aadhaar_records)').all().map((c) => c.name)
+  );
+  if (!cols.has('email')) syncWrapper.exec('ALTER TABLE aadhaar_records ADD COLUMN email TEXT');
+  if (!cols.has('phone')) syncWrapper.exec('ALTER TABLE aadhaar_records ADD COLUMN phone TEXT');
+
+  const dbAdapter = wrapSqliteSync(syncWrapper);
+  await seedDefaultAdmin(dbAdapter);
+  return dbAdapter;
+}
+
+async function openDatabase() {
+  const mysqlCfg = getMysqlConfig();
+  if (mysqlCfg) {
+    try {
+      dbErrorMessage = null;
+      return await openMysqlAdapter(mysqlCfg);
+    } catch (err) {
+      dbErrorMessage = err?.message || String(err);
+      console.error(
+        'MySQL connection failed, falling back to SQLite so server stays available:',
+        dbErrorMessage
+      );
+    }
+  }
+  return openSqliteAdapter();
 }
 
 async function ensureDbReady() {
-  if (dbInstance) return dbInstance;
+  if (adapter) return adapter;
   if (!initPromise) {
     initPromise = openDatabase()
       .then((db) => {
-        dbInstance = db;
+        adapter = db;
         return db;
       })
       .catch((err) => {
@@ -264,27 +434,37 @@ async function ensureDbReady() {
   return initPromise;
 }
 
-function getDb() {
-  if (!dbInstance) {
-    throw new Error('Database not initialized yet');
-  }
-  return dbInstance;
+function getDbEngine() {
+  return adapter ? adapter.engine : 'initializing';
 }
 
-function authenticateAdmin(username, password) {
-  const db = getDb();
-  const admin = db
-    .prepare('SELECT id, username, password_hash, full_name FROM admins WHERE username = ?')
-    .get(username);
+function getDbStatus() {
+  return {
+    engine: getDbEngine(),
+    mysqlFallbackError: dbErrorMessage,
+  };
+}
+
+async function getDb() {
+  return ensureDbReady();
+}
+
+async function authenticateAdmin(username, password) {
+  const db = await getDb();
+  const admin = await db.queryOne(
+    'SELECT id, username, password_hash, full_name FROM admins WHERE username = ?',
+    [username]
+  );
   if (!admin || !verifyPassword(password, admin.password_hash)) {
     return null;
   }
   const token = crypto.randomBytes(32).toString('hex');
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
-  db.prepare(
-    'INSERT INTO sessions (token, admin_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
-  ).run(token, admin.id, expiresAt, now.toISOString());
+  await db.execute(
+    'INSERT INTO sessions (token, admin_id, expires_at, created_at) VALUES (?, ?, ?, ?)',
+    [token, admin.id, expiresAt, now.toISOString()]
+  );
 
   return {
     token,
@@ -297,20 +477,19 @@ function authenticateAdmin(username, password) {
   };
 }
 
-function getSessionAdmin(token) {
+async function getSessionAdmin(token) {
   if (!token) return null;
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT s.token, s.expires_at, a.id, a.username, a.full_name
-       FROM sessions s
-       JOIN admins a ON a.id = s.admin_id
-       WHERE s.token = ?`
-    )
-    .get(token);
+  const db = await getDb();
+  const row = await db.queryOne(
+    `SELECT s.token, s.expires_at, a.id, a.username, a.full_name
+     FROM sessions s
+     JOIN admins a ON a.id = s.admin_id
+     WHERE s.token = ?`,
+    [token]
+  );
   if (!row) return null;
   if (new Date(row.expires_at).getTime() <= Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    await db.execute('DELETE FROM sessions WHERE token = ?', [token]);
     return null;
   }
   return {
@@ -320,26 +499,30 @@ function getSessionAdmin(token) {
   };
 }
 
-function deleteSession(token) {
+async function deleteSession(token) {
   if (!token) return;
-  getDb().prepare('DELETE FROM sessions WHERE token = ?').run(token);
+  const db = await getDb();
+  await db.execute('DELETE FROM sessions WHERE token = ?', [token]);
 }
 
-function findRecordByPayloadHash(hash) {
-  return getDb()
-    .prepare('SELECT * FROM aadhaar_records WHERE raw_payload_hash = ? ORDER BY id DESC LIMIT 1')
-    .get(hash);
+async function findRecordByPayloadHash(hash) {
+  const db = await getDb();
+  return db.queryOne(
+    'SELECT * FROM aadhaar_records WHERE raw_payload_hash = ? ORDER BY id DESC LIMIT 1',
+    [hash]
+  );
 }
 
-function getRecordById(id) {
-  return getDb().prepare('SELECT * FROM aadhaar_records WHERE id = ?').get(id);
+async function getRecordById(id) {
+  const db = await getDb();
+  return db.queryOne('SELECT * FROM aadhaar_records WHERE id = ?', [id]);
 }
 
-function insertAadhaarRecord(record) {
-  const db = getDb();
+async function insertAadhaarRecord(record) {
+  const db = await getDb();
   const now = new Date().toISOString();
-  const stmt = db.prepare(`
-    INSERT INTO aadhaar_records (
+  const result = await db.execute(
+    `INSERT INTO aadhaar_records (
       qr_format, version, reference_id, aadhaar_last4, name, dob, yob, gender,
       care_of, house, street, landmark, locality, vtc, post_office, sub_district,
       district, state, pincode, full_address, email_mobile_indicator, email, phone, email_hash,
@@ -353,52 +536,51 @@ function insertAadhaarRecord(record) {
       ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?
-    )
-  `);
-
-  const result = stmt.run(
-    record.qr_format,
-    record.version ?? null,
-    record.reference_id ?? null,
-    record.aadhaar_last4 ?? null,
-    record.name ?? null,
-    record.dob ?? null,
-    record.yob ?? null,
-    record.gender ?? null,
-    record.care_of ?? null,
-    record.house ?? null,
-    record.street ?? null,
-    record.landmark ?? null,
-    record.locality ?? null,
-    record.vtc ?? null,
-    record.post_office ?? null,
-    record.sub_district ?? null,
-    record.district ?? null,
-    record.state ?? null,
-    record.pincode ?? null,
-    record.full_address ?? null,
-    record.email_mobile_indicator ?? 0,
-    record.email ?? null,
-    record.phone ?? null,
-    record.email_hash ?? null,
-    record.mobile_hash ?? null,
-    record.photo_data_url ?? null,
-    record.signature_present ? 1 : 0,
-    record.signature_hex_preview ?? null,
-    record.raw_payload,
-    record.raw_payload_hash,
-    record.scan_source || 'CAMERA',
-    record.verification_status || 'PENDING',
-    record.notes ?? null,
-    now,
-    now
+    )`,
+    [
+      record.qr_format,
+      record.version ?? null,
+      record.reference_id ?? null,
+      record.aadhaar_last4 ?? null,
+      record.name ?? null,
+      record.dob ?? null,
+      record.yob ?? null,
+      record.gender ?? null,
+      record.care_of ?? null,
+      record.house ?? null,
+      record.street ?? null,
+      record.landmark ?? null,
+      record.locality ?? null,
+      record.vtc ?? null,
+      record.post_office ?? null,
+      record.sub_district ?? null,
+      record.district ?? null,
+      record.state ?? null,
+      record.pincode ?? null,
+      record.full_address ?? null,
+      record.email_mobile_indicator ?? 0,
+      record.email ?? null,
+      record.phone ?? null,
+      record.email_hash ?? null,
+      record.mobile_hash ?? null,
+      record.photo_data_url ?? null,
+      record.signature_present ? 1 : 0,
+      record.signature_hex_preview ?? null,
+      record.raw_payload,
+      record.raw_payload_hash,
+      record.scan_source || 'CAMERA',
+      record.verification_status || 'PENDING',
+      record.notes ?? null,
+      now,
+      now,
+    ]
   );
 
-  return getRecordById(result.lastInsertRowid);
+  return getRecordById(result.insertId);
 }
 
-function listRecords({ search = '', status = 'ALL', format = 'ALL', page = 1, pageSize = 20 }) {
-  const db = getDb();
+async function listRecords({ search = '', status = 'ALL', format = 'ALL', page = 1, pageSize = 20 }) {
+  const db = await getDb();
   const conditions = [];
   const params = [];
 
@@ -433,95 +615,97 @@ function listRecords({ search = '', status = 'ALL', format = 'ALL', page = 1, pa
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const totalRow = db
-    .prepare(`SELECT COUNT(*) AS total FROM aadhaar_records ${whereClause}`)
-    .get(...params);
+  const totalRow = await db.queryOne(
+    `SELECT COUNT(*) AS total FROM aadhaar_records ${whereClause}`,
+    params
+  );
 
   const safeLimit = Math.min(Math.max(Number(pageSize) || 20, 1), 500);
   const safePage = Math.max(Number(page) || 1, 1);
   const offset = (safePage - 1) * safeLimit;
 
-  const rows = db
-    .prepare(
-      `SELECT * FROM aadhaar_records ${whereClause}
-       ORDER BY datetime(scanned_at) DESC, id DESC
-       LIMIT ? OFFSET ?`
-    )
-    .all(...params, safeLimit, offset);
+  const rows = await db.queryAll(
+    `SELECT * FROM aadhaar_records ${whereClause}
+     ORDER BY scanned_at DESC, id DESC
+     LIMIT ? OFFSET ?`,
+    [...params, safeLimit, offset]
+  );
 
+  const total = Number(totalRow?.total) || 0;
   return {
     records: rows,
-    total: totalRow.total,
+    total,
     page: safePage,
     pageSize: safeLimit,
-    totalPages: Math.max(Math.ceil(totalRow.total / safeLimit), 1),
+    totalPages: Math.max(Math.ceil(total / safeLimit), 1),
   };
 }
 
-function getAnalytics() {
-  const db = getDb();
-  const summary = db
-    .prepare(`
-      SELECT
-        COUNT(*) AS totalScans,
-        SUM(CASE WHEN verification_status = 'VERIFIED' THEN 1 ELSE 0 END) AS verifiedCount,
-        SUM(CASE WHEN verification_status = 'PENDING' THEN 1 ELSE 0 END) AS pendingCount,
-        SUM(CASE WHEN verification_status = 'FLAGGED' THEN 1 ELSE 0 END) AS flaggedCount,
-        SUM(CASE WHEN qr_format LIKE 'SECURE_QR%' THEN 1 ELSE 0 END) AS secureQrCount,
-        SUM(CASE WHEN qr_format = 'LEGACY_XML' THEN 1 ELSE 0 END) AS legacyXmlCount,
-        SUM(CASE WHEN date(scanned_at) = date('now') THEN 1 ELSE 0 END) AS todayScans
-      FROM aadhaar_records
-    `)
-    .get();
+async function getAnalytics() {
+  const db = await getDb();
+  const todayPrefix = `${new Date().toISOString().slice(0, 10)}%`;
+  const summary = await db.queryOne(
+    `SELECT
+      COUNT(*) AS totalScans,
+      SUM(CASE WHEN verification_status = 'VERIFIED' THEN 1 ELSE 0 END) AS verifiedCount,
+      SUM(CASE WHEN verification_status = 'PENDING' THEN 1 ELSE 0 END) AS pendingCount,
+      SUM(CASE WHEN verification_status = 'FLAGGED' THEN 1 ELSE 0 END) AS flaggedCount,
+      SUM(CASE WHEN qr_format LIKE 'SECURE_QR%' THEN 1 ELSE 0 END) AS secureQrCount,
+      SUM(CASE WHEN qr_format = 'LEGACY_XML' THEN 1 ELSE 0 END) AS legacyXmlCount,
+      SUM(CASE WHEN scanned_at LIKE ? THEN 1 ELSE 0 END) AS todayScans
+    FROM aadhaar_records`,
+    [todayPrefix]
+  );
 
-  const byState = db
-    .prepare(`
-      SELECT COALESCE(NULLIF(TRIM(state), ''), 'Unknown') AS state, COUNT(*) AS count
-      FROM aadhaar_records
-      GROUP BY COALESCE(NULLIF(TRIM(state), ''), 'Unknown')
-      ORDER BY count DESC
-      LIMIT 6
-    `)
-    .all();
+  const byState = await db.queryAll(
+    `SELECT COALESCE(NULLIF(TRIM(state), ''), 'Unknown') AS state, COUNT(*) AS count
+     FROM aadhaar_records
+     GROUP BY COALESCE(NULLIF(TRIM(state), ''), 'Unknown')
+     ORDER BY count DESC
+     LIMIT 6`
+  );
 
   return {
-    totalScans: summary.totalScans || 0,
-    verifiedCount: summary.verifiedCount || 0,
-    pendingCount: summary.pendingCount || 0,
-    flaggedCount: summary.flaggedCount || 0,
-    secureQrCount: summary.secureQrCount || 0,
-    legacyXmlCount: summary.legacyXmlCount || 0,
-    todayScans: summary.todayScans || 0,
-    byState,
+    totalScans: Number(summary?.totalScans) || 0,
+    verifiedCount: Number(summary?.verifiedCount) || 0,
+    pendingCount: Number(summary?.pendingCount) || 0,
+    flaggedCount: Number(summary?.flaggedCount) || 0,
+    secureQrCount: Number(summary?.secureQrCount) || 0,
+    legacyXmlCount: Number(summary?.legacyXmlCount) || 0,
+    todayScans: Number(summary?.todayScans) || 0,
+    byState: byState.map((row) => ({ state: row.state, count: Number(row.count) || 0 })),
   };
 }
 
-function updateRecord(id, { verification_status, notes }) {
-  const existing = getRecordById(id);
+async function updateRecord(id, { verification_status, notes }) {
+  const existing = await getRecordById(id);
   if (!existing) return null;
 
   const nextStatus = verification_status ?? existing.verification_status;
   const nextNotes = notes !== undefined ? notes : existing.notes;
   const now = new Date().toISOString();
 
-  getDb()
-    .prepare(
-      `UPDATE aadhaar_records
-       SET verification_status = ?, notes = ?, updated_at = ?
-       WHERE id = ?`
-    )
-    .run(nextStatus, nextNotes, now, id);
+  const db = await getDb();
+  await db.execute(
+    `UPDATE aadhaar_records
+     SET verification_status = ?, notes = ?, updated_at = ?
+     WHERE id = ?`,
+    [nextStatus, nextNotes, now, id]
+  );
 
   return getRecordById(id);
 }
 
-function deleteRecord(id) {
-  const result = getDb().prepare('DELETE FROM aadhaar_records WHERE id = ?').run(id);
-  return result.changes > 0;
+async function deleteRecord(id) {
+  const db = await getDb();
+  const result = await db.execute('DELETE FROM aadhaar_records WHERE id = ?', [id]);
+  return result.affectedRows > 0;
 }
 
 module.exports = {
   ensureDbReady,
+  getDbEngine,
+  getDbStatus,
   hashPassword,
   verifyPassword,
   authenticateAdmin,

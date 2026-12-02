@@ -6,6 +6,7 @@ const path = require('node:path');
 const QRCode = require('qrcode');
 const {
   ensureDbReady,
+  getDbStatus,
   authenticateAdmin,
   deleteRecord,
   deleteSession,
@@ -67,12 +68,22 @@ function recordFailedLogin(ip) {
   }
 }
 
-// Health check responds immediately
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, timestamp: new Date().toISOString() });
+// Health check responds immediately with DB status
+app.get('/api/health', async (_req, res) => {
+  try {
+    await ensureDbReady();
+  } catch {
+    // Still report health status
+  }
+  const dbStatus = getDbStatus();
+  res.json({
+    ok: true,
+    dbEngine: dbStatus.engine,
+    timestamp: new Date().toISOString(),
+  });
 });
 
-// Ensure SQLite database is ready before handling API routes
+// Ensure database is ready before handling API routes
 app.use('/api', async (_req, res, next) => {
   try {
     await ensureDbReady();
@@ -93,15 +104,20 @@ function extractToken(req) {
   return null;
 }
 
-function requireAdmin(req, res, next) {
-  const token = extractToken(req);
-  const admin = getSessionAdmin(token);
-  if (!admin) {
-    return res.status(401).json({ error: 'Authentication required' });
+async function requireAdmin(req, res, next) {
+  try {
+    const token = extractToken(req);
+    const admin = await getSessionAdmin(token);
+    if (!admin) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+    req.admin = admin;
+    req.authToken = token;
+    next();
+  } catch (err) {
+    console.error('Auth verification error:', err);
+    res.status(500).json({ error: 'Authentication check failed' });
   }
-  req.admin = admin;
-  req.authToken = token;
-  next();
 }
 
 function sanitizePublicRecord(row) {
@@ -155,49 +171,63 @@ function computeUidaiHash(value, lastDigit) {
 }
 
 // Auth routes
-app.post('/api/auth/login', (req, res) => {
-  const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
-  const rateCheck = checkLoginRateLimit(clientIp);
-  if (!rateCheck.allowed) {
-    return res
-      .status(429)
-      .json({ error: `Too many login attempts. Try again in ${rateCheck.retryAfterSec}s.` });
-  }
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+    const rateCheck = checkLoginRateLimit(clientIp);
+    if (!rateCheck.allowed) {
+      return res
+        .status(429)
+        .json({ error: `Too many login attempts. Try again in ${rateCheck.retryAfterSec}s.` });
+    }
 
-  const { username, password } = req.body || {};
-  if (!username || !password) {
-    return res.status(400).json({ error: 'Username and password are required' });
+    const { username, password } = req.body || {};
+    if (!username || !password) {
+      return res.status(400).json({ error: 'Username and password are required' });
+    }
+    const session = await authenticateAdmin(String(username).trim(), String(password));
+    if (!session) {
+      recordFailedLogin(clientIp);
+      return res.status(401).json({ error: 'Invalid username or password' });
+    }
+    loginAttempts.delete(clientIp);
+    res.cookie(COOKIE_NAME, session.token, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: Boolean(req.secure),
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+      path: '/',
+    });
+    res.json({ admin: session.admin, expiresAt: session.expiresAt });
+  } catch (err) {
+    console.error('Login error:', err);
+    res.status(500).json({ error: 'Login failed due to server error' });
   }
-  const session = authenticateAdmin(String(username).trim(), String(password));
-  if (!session) {
-    recordFailedLogin(clientIp);
-    return res.status(401).json({ error: 'Invalid username or password' });
-  }
-  loginAttempts.delete(clientIp);
-  res.cookie(COOKIE_NAME, session.token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: Boolean(req.secure),
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-    path: '/',
-  });
-  res.json({ admin: session.admin, expiresAt: session.expiresAt });
 });
 
-app.post('/api/auth/logout', (req, res) => {
-  const token = extractToken(req);
-  if (token) deleteSession(token);
+app.post('/api/auth/logout', async (req, res) => {
+  try {
+    const token = extractToken(req);
+    if (token) await deleteSession(token);
+  } catch {
+    // Ignore session cleanup errors
+  }
   res.clearCookie(COOKIE_NAME, { path: '/' });
   res.json({ ok: true });
 });
 
-app.get('/api/auth/me', (req, res) => {
-  const token = extractToken(req);
-  const admin = getSessionAdmin(token);
-  if (!admin) {
-    return res.status(401).json({ error: 'Not authenticated' });
+app.get('/api/auth/me', async (req, res) => {
+  try {
+    const token = extractToken(req);
+    const admin = await getSessionAdmin(token);
+    if (!admin) {
+      return res.status(401).json({ error: 'Not authenticated' });
+    }
+    res.json({ admin });
+  } catch (err) {
+    console.error('Session check error:', err);
+    res.status(500).json({ error: 'Failed to verify session' });
   }
-  res.json({ admin });
 });
 
 // Public Scanner routes
@@ -217,7 +247,7 @@ app.post('/api/scans', async (req, res) => {
     const parsed = await parseAadhaarQr(rawPayload);
 
     if (!allowDuplicate) {
-      const existing = findRecordByPayloadHash(parsed.raw_payload_hash);
+      const existing = await findRecordByPayloadHash(parsed.raw_payload_hash);
       if (existing) {
         return res.status(200).json({
           duplicate: true,
@@ -227,7 +257,7 @@ app.post('/api/scans', async (req, res) => {
       }
     }
 
-    const saved = insertAadhaarRecord({
+    const saved = await insertAadhaarRecord({
       ...parsed,
       scan_source: ['CAMERA', 'IMAGE_UPLOAD', 'MANUAL_PASTE', 'SAMPLE'].includes(scanSource)
         ? scanSource
@@ -245,12 +275,13 @@ app.post('/api/scans', async (req, res) => {
   }
 });
 
-app.post('/api/scans/:id/verify-contact', (req, res) => {
-  const id = Number(req.params.id);
-  const record = getRecordById(id);
-  if (!record) {
-    return res.status(404).json({ error: 'Record not found' });
-  }
+app.post('/api/scans/:id/verify-contact', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const record = await getRecordById(id);
+    if (!record) {
+      return res.status(404).json({ error: 'Record not found' });
+    }
   const { mobile, email } = req.body || {};
   const lastDigit = record.aadhaar_last4 ? record.aadhaar_last4.slice(-1) : '1';
   const result = {};
@@ -278,6 +309,9 @@ app.post('/api/scans/:id/verify-contact', (req, res) => {
   }
 
   res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to verify contact hash' });
+  }
 });
 
 app.get('/api/samples', async (_req, res) => {
@@ -323,53 +357,75 @@ app.get('/api/samples', async (_req, res) => {
 });
 
 // Protected Admin routes
-app.get('/api/admin/analytics', requireAdmin, (_req, res) => {
-  res.json(getAnalytics());
+app.get('/api/admin/analytics', requireAdmin, async (_req, res) => {
+  try {
+    res.json(await getAnalytics());
+  } catch (err) {
+    console.error('Analytics error:', err);
+    res.status(500).json({ error: 'Failed to load analytics' });
+  }
 });
 
-app.get('/api/admin/records', requireAdmin, (req, res) => {
-  const { search = '', status = 'ALL', format = 'ALL', page = 1, pageSize = 20 } = req.query;
-  const result = listRecords({ search, status, format, page, pageSize });
-  res.json({
-    ...result,
-    records: result.records.map((r) => ({
-      ...sanitizePublicRecord(r),
-      raw_payload_hash: r.raw_payload_hash,
-    })),
-  });
+app.get('/api/admin/records', requireAdmin, async (req, res) => {
+  try {
+    const { search = '', status = 'ALL', format = 'ALL', page = 1, pageSize = 20 } = req.query;
+    const result = await listRecords({ search, status, format, page, pageSize });
+    res.json({
+      ...result,
+      records: result.records.map((r) => ({
+        ...sanitizePublicRecord(r),
+        raw_payload_hash: r.raw_payload_hash,
+      })),
+    });
+  } catch (err) {
+    console.error('List records error:', err);
+    res.status(500).json({ error: 'Failed to list records' });
+  }
 });
 
-app.get('/api/admin/records/:id', requireAdmin, (req, res) => {
-  const record = getRecordById(Number(req.params.id));
-  if (!record) {
-    return res.status(404).json({ error: 'Record not found' });
+app.get('/api/admin/records/:id', requireAdmin, async (req, res) => {
+  try {
+    const record = await getRecordById(Number(req.params.id));
+    if (!record) {
+      return res.status(404).json({ error: 'Record not found' });
+    }
+    res.json({ record });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to load record' });
   }
-  res.json({ record });
 });
 
-app.patch('/api/admin/records/:id', requireAdmin, (req, res) => {
-  const id = Number(req.params.id);
-  const { verification_status, notes } = req.body || {};
-  if (
-    verification_status !== undefined &&
-    !['PENDING', 'VERIFIED', 'FLAGGED'].includes(verification_status)
-  ) {
-    return res.status(400).json({ error: 'Invalid verification_status' });
-  }
+app.patch('/api/admin/records/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { verification_status, notes } = req.body || {};
+    if (
+      verification_status !== undefined &&
+      !['PENDING', 'VERIFIED', 'FLAGGED'].includes(verification_status)
+    ) {
+      return res.status(400).json({ error: 'Invalid verification_status' });
+    }
 
-  const updated = updateRecord(id, { verification_status, notes });
-  if (!updated) {
-    return res.status(404).json({ error: 'Record not found' });
+    const updated = await updateRecord(id, { verification_status, notes });
+    if (!updated) {
+      return res.status(404).json({ error: 'Record not found' });
+    }
+    res.json({ record: updated });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to update record' });
   }
-  res.json({ record: updated });
 });
 
-app.delete('/api/admin/records/:id', requireAdmin, (req, res) => {
-  const deleted = deleteRecord(Number(req.params.id));
-  if (!deleted) {
-    return res.status(404).json({ error: 'Record not found' });
+app.delete('/api/admin/records/:id', requireAdmin, async (req, res) => {
+  try {
+    const deleted = await deleteRecord(Number(req.params.id));
+    if (!deleted) {
+      return res.status(404).json({ error: 'Record not found' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to delete record' });
   }
-  res.json({ ok: true });
 });
 
 function escapeCsvCell(val) {
@@ -381,77 +437,81 @@ function escapeCsvCell(val) {
   return str;
 }
 
-app.get('/api/admin/export', requireAdmin, (req, res) => {
-  const { format = 'csv', search = '', status = 'ALL', qrFormat = 'ALL' } = req.query;
-  const { records } = listRecords({
-    search,
-    status,
-    format: qrFormat,
-    page: 1,
-    pageSize: 500,
-  });
+app.get('/api/admin/export', requireAdmin, async (req, res) => {
+  try {
+    const { format = 'csv', search = '', status = 'ALL', qrFormat = 'ALL' } = req.query;
+    const { records } = await listRecords({
+      search,
+      status,
+      format: qrFormat,
+      page: 1,
+      pageSize: 500,
+    });
 
-  if (format === 'json') {
-    const clean = records.map(sanitizePublicRecord);
-    res.setHeader('Content-Type', 'application/json');
-    res.setHeader('Content-Disposition', 'attachment; filename="aadhaar-records.json"');
-    return res.send(JSON.stringify(clean, null, 2));
+    if (format === 'json') {
+      const clean = records.map(sanitizePublicRecord);
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Content-Disposition', 'attachment; filename="aadhaar-records.json"');
+      return res.send(JSON.stringify(clean, null, 2));
+    }
+
+    const headers = [
+      'ID',
+      'Name',
+      'Phone',
+      'Email',
+      'Reference ID',
+      'Aadhaar Last 4',
+      'DOB',
+      'Gender',
+      'Care Of',
+      'Full Address',
+      'District',
+      'State',
+      'Pincode',
+      'QR Format',
+      'Scan Source',
+      'Verification Status',
+      'Signature Present',
+      'Notes',
+      'Scanned At',
+    ];
+
+    const lines = [headers.join(',')];
+    for (const r of records) {
+      lines.push(
+        [
+          r.id,
+          r.name,
+          r.phone,
+          r.email,
+          r.reference_id,
+          r.aadhaar_last4,
+          r.dob || r.yob,
+          r.gender,
+          r.care_of,
+          r.full_address,
+          r.district,
+          r.state,
+          r.pincode,
+          r.qr_format,
+          r.scan_source,
+          r.verification_status,
+          r.signature_present ? 'Yes' : 'No',
+          r.notes,
+          r.scanned_at,
+        ]
+          .map(escapeCsvCell)
+          .join(',')
+      );
+    }
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="aadhaar-records.csv"');
+    res.send(lines.join('\r\n'));
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to export records' });
   }
-
-  const headers = [
-    'ID',
-    'Name',
-    'Phone',
-    'Email',
-    'Reference ID',
-    'Aadhaar Last 4',
-    'DOB',
-    'Gender',
-    'Care Of',
-    'Full Address',
-    'District',
-    'State',
-    'Pincode',
-    'QR Format',
-    'Scan Source',
-    'Verification Status',
-    'Signature Present',
-    'Notes',
-    'Scanned At',
-  ];
-
-  const lines = [headers.join(',')];
-  for (const r of records) {
-    lines.push(
-      [
-        r.id,
-        r.name,
-        r.phone,
-        r.email,
-        r.reference_id,
-        r.aadhaar_last4,
-        r.dob || r.yob,
-        r.gender,
-        r.care_of,
-        r.full_address,
-        r.district,
-        r.state,
-        r.pincode,
-        r.qr_format,
-        r.scan_source,
-        r.verification_status,
-        r.signature_present ? 'Yes' : 'No',
-        r.notes,
-        r.scanned_at,
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    );
-  }
-
-  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="aadhaar-records.csv"');
-  res.send(lines.join('\r\n'));
 });
 
 // Serve built frontend in production / when dist exists
