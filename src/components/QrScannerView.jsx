@@ -12,6 +12,10 @@ import {
   AlertCircle,
   Download,
   RefreshCw,
+  X,
+  Copy,
+  Check,
+  Eye,
 } from 'lucide-react';
 import { api } from '../api';
 import ResidentCard from './ResidentCard';
@@ -68,6 +72,26 @@ async function enhanceQrImageFile(file) {
   }
 }
 
+function formatRecordSummary(record) {
+  if (!record) return '';
+  return [
+    record.name ? `Name: ${record.name}` : null,
+    record.aadhaar_last4
+      ? `Aadhaar: XXXX-XXXX-${record.aadhaar_last4}`
+      : record.reference_id
+      ? `Ref ID: ${record.reference_id}`
+      : null,
+    record.phone ? `Phone: ${record.phone}` : null,
+    record.email ? `Email: ${record.email}` : null,
+    record.dob || record.yob ? `DOB: ${record.dob || record.yob}` : null,
+    record.gender ? `Gender: ${record.gender}` : null,
+    record.full_address ? `Address: ${record.full_address}` : null,
+    `Format: ${record.qr_format}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 export default function QrScannerView() {
   const [mode, setMode] = useState('camera'); // 'camera' | 'upload' | 'manual'
   const [cameras, setCameras] = useState([]);
@@ -84,6 +108,8 @@ export default function QrScannerView() {
   const [statusNotice, setStatusNotice] = useState(null);
   const [lastRecord, setLastRecord] = useState(null);
   const [lastRawPayload, setLastRawPayload] = useState('');
+  const [showResultPopup, setShowResultPopup] = useState(false);
+  const [copied, setCopied] = useState(false);
 
   const scannerRef = useRef(null);
   const fileScannerRef = useRef(null);
@@ -109,15 +135,13 @@ export default function QrScannerView() {
         setCameras(devices || []);
         if (devices && devices.length > 0 && !selectedCamera) {
           const backCam = devices.find((d) => /back|rear|environment/i.test(d.label));
-          setSelectedCamera((backCam || devices[0]).id);
+          if (backCam) {
+            setSelectedCamera(backCam.id);
+          }
         }
       })
       .catch(() => {
-        if (!cancelled) {
-          setCameraError(
-            'Camera access is unavailable or permission was denied. You can still upload a QR screenshot or paste QR data.'
-          );
-        }
+        // Ignore pre-permission enumeration failure; startCamera will request permission via facingMode
       });
 
     return () => {
@@ -145,11 +169,6 @@ export default function QrScannerView() {
     setError('');
     setCameraError('');
     setStatusNotice(null);
-
-    if (!selectedCamera && cameras.length === 0) {
-      setCameraError('No camera device found.');
-      return;
-    }
 
     try {
       await stopCamera();
@@ -179,7 +198,8 @@ export default function QrScannerView() {
     } catch (err) {
       setScanning(false);
       setCameraError(
-        err?.message || 'Unable to start camera stream. Allow camera permissions or use Upload Image.'
+        err?.message ||
+          'Unable to start camera stream. Allow camera permissions or use Upload Screenshot.'
       );
     }
   }
@@ -189,6 +209,7 @@ export default function QrScannerView() {
     setError('');
     setStatusNotice(null);
     setLastRawPayload(rawPayload);
+    setCopied(false);
 
     try {
       const res = await api.saveScan({ rawPayload, scanSource, allowDuplicate });
@@ -206,9 +227,10 @@ export default function QrScannerView() {
           text: `${res.message} Saved as Record #${res.record.id}.`,
         });
       }
+      setShowResultPopup(true);
     } catch (err) {
       setError(err.message || 'Failed to decode Aadhaar QR payload');
-      setLastRecord(null);
+      setShowResultPopup(false);
     } finally {
       setProcessing(false);
     }
@@ -221,10 +243,8 @@ export default function QrScannerView() {
     setStatusNotice(null);
 
     try {
-      // Pass 1: Native BarcodeDetector (great for dense Version 30+ Aadhaar QR screenshots)
       let decoded = await decodeWithNativeBarcodeDetector(file);
 
-      // Pass 2: Html5Qrcode file scan
       if (!decoded) {
         if (!fileScannerRef.current) {
           fileScannerRef.current = new Html5Qrcode('aadhaar-file-qr-helper', {
@@ -235,7 +255,6 @@ export default function QrScannerView() {
         try {
           decoded = await fileScannerRef.current.scanFile(file, false);
         } catch {
-          // Pass 3: Upscale + binarize image and retry
           const enhancedFile = await enhanceQrImageFile(file);
           decoded =
             (await decodeWithNativeBarcodeDetector(enhancedFile)) ||
@@ -257,10 +276,33 @@ export default function QrScannerView() {
     }
   }
 
+  function handleScanAnother() {
+    setShowResultPopup(false);
+    setError('');
+    if (mode === 'camera') {
+      requestAnimationFrame(() => {
+        startCamera();
+      });
+    }
+  }
+
+  async function handleCopyDetails() {
+    if (!lastRecord || !navigator?.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(formatRecordSummary(lastRecord));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Ignore clipboard failures
+    }
+  }
+
+  const isPopupVisible = showResultPopup && Boolean(lastRecord);
+
   return (
-    <div className="scanner-grid">
-      {/* Left column: Scanner Controls */}
-      <div className="card">
+    <div className="scanner-shell">
+      {/* Scanner Card (automatically hidden when scanned result popup is open) */}
+      <div className="card" style={{ display: isPopupVisible ? 'none' : 'block' }}>
         <div className="card-header">
           <h2 className="card-title">
             <QrCode size={18} color="var(--primary)" /> Scan Aadhaar QR Code
@@ -302,7 +344,7 @@ export default function QrScannerView() {
 
           {mode === 'camera' && (
             <div>
-              {cameras.length > 0 && (
+              {cameras.length > 1 && (
                 <div style={{ marginBottom: 14 }}>
                   <label className="field-label">Camera Device</label>
                   <select
@@ -311,6 +353,7 @@ export default function QrScannerView() {
                     onChange={(e) => setSelectedCamera(e.target.value)}
                     disabled={scanning}
                   >
+                    <option value="">Auto (Rear Camera)</option>
                     {cameras.map((cam) => (
                       <option key={cam.id} value={cam.id}>
                         {cam.label || `Camera ${cam.id.slice(0, 8)}`}
@@ -325,11 +368,11 @@ export default function QrScannerView() {
                 {!scanning && (
                   <div style={{ padding: 28, textAlign: 'center', color: '#cbd5e1' }}>
                     <Camera size={40} style={{ opacity: 0.7, marginBottom: 10 }} />
-                    <div style={{ fontSize: 14, fontWeight: 500, color: '#f8fafc' }}>
-                      Point camera at the QR code in the Aadhaar / mAadhaar app
+                    <div style={{ fontSize: 15, fontWeight: 600, color: '#f8fafc' }}>
+                      Ready to scan Aadhaar QR
                     </div>
-                    <div style={{ fontSize: 12, marginTop: 6, color: '#94a3b8' }}>
-                      Hold steady in bright lighting so high-density Secure QR dots focus clearly.
+                    <div style={{ fontSize: 13, marginTop: 6, color: '#94a3b8' }}>
+                      Tap Start Camera and point at the QR code in the Aadhaar / mAadhaar app.
                     </div>
                   </div>
                 )}
@@ -349,7 +392,7 @@ export default function QrScannerView() {
                     className="btn btn-primary"
                     onClick={startCamera}
                     disabled={processing}
-                    style={{ flex: 1 }}
+                    style={{ flex: 1, minHeight: 46 }}
                   >
                     <Play size={16} /> Start Camera Scanner
                   </button>
@@ -358,7 +401,7 @@ export default function QrScannerView() {
                     type="button"
                     className="btn btn-danger"
                     onClick={stopCamera}
-                    style={{ flex: 1 }}
+                    style={{ flex: 1, minHeight: 46 }}
                   >
                     <StopCircle size={16} /> Stop Camera
                   </button>
@@ -386,7 +429,9 @@ export default function QrScannerView() {
               >
                 <Upload size={34} color="var(--primary)" style={{ marginBottom: 10 }} />
                 <div style={{ fontWeight: 600, fontSize: 15 }}>
-                  {processing ? 'Decoding QR image...' : 'Drop Aadhaar QR screenshot here or click to browse'}
+                  {processing
+                    ? 'Decoding QR image...'
+                    : 'Tap to upload Aadhaar QR screenshot'}
                 </div>
                 <div style={{ fontSize: 13, color: 'var(--text-light)', marginTop: 6 }}>
                   Supports PNG, JPG, WebP screenshots from mAadhaar / Aadhaar app or cropped e-Aadhaar
@@ -415,7 +460,9 @@ export default function QrScannerView() {
                   handleDecodedPayload(manualText, 'MANUAL_PASTE');
                 }}
               >
-                <label className="field-label">Raw QR Payload (Aadhaar App vCard / Secure BigInt / XML / JSON)</label>
+                <label className="field-label">
+                  Raw QR Payload (Aadhaar App vCard / Secure BigInt / XML / JSON)
+                </label>
                 <textarea
                   className="textarea mono"
                   rows={5}
@@ -427,6 +474,7 @@ export default function QrScannerView() {
                   <button
                     type="submit"
                     className="btn btn-primary"
+                    style={{ width: '100%' }}
                     disabled={processing || !manualText.trim()}
                   >
                     <Sparkles size={16} /> {processing ? 'Decoding...' : 'Decode & Save to Database'}
@@ -476,51 +524,103 @@ export default function QrScannerView() {
         </div>
       </div>
 
-      {/* Right column: Decoded Result Preview */}
-      <div className="card">
-        <div className="card-header">
-          <h2 className="card-title">
-            <CheckCircle2 size={18} color="var(--success)" /> Decoded Aadhaar Details
-          </h2>
-          {lastRecord && <span className="mono" style={{ fontSize: 12, color: 'var(--text-light)' }}>Record #{lastRecord.id}</span>}
+      {/* Quick reopen bar when popup was closed */}
+      {!isPopupVisible && lastRecord && (
+        <div className="last-scan-banner">
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 12, color: 'var(--text-light)', fontWeight: 600 }}>
+              LAST SCANNED RECORD #{lastRecord.id}
+            </div>
+            <div style={{ fontWeight: 600, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {lastRecord.name || lastRecord.phone || 'Decoded Resident'}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setShowResultPopup(true)}
+          >
+            <Eye size={15} /> View Details
+          </button>
         </div>
+      )}
 
-        <div className="card-body">
-          {statusNotice && (
-            <div className={`alert alert-${statusNotice.type}`}>
-              <CheckCircle2 size={18} style={{ flexShrink: 0, marginTop: 1 }} />
-              <div style={{ flex: 1 }}>
-                <div>{statusNotice.text}</div>
-                {statusNotice.canForceSave && lastRawPayload && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    style={{ marginTop: 8 }}
-                    onClick={() => handleDecodedPayload(lastRawPayload, statusNotice.scanSource, true)}
-                  >
-                    <RefreshCw size={13} /> Save New Scan Entry Anyway
-                  </button>
-                )}
+      {/* Scanned Result Popup Card (shown immediately after scan while scanner hides) */}
+      {isPopupVisible && (
+        <div className="scan-popup-wrap" role="dialog" aria-modal="true" aria-label="Scanned Aadhaar Details">
+          <div className="scan-popup-card">
+            <div className="card-header">
+              <h2 className="card-title">
+                <CheckCircle2 size={18} color="var(--success)" /> Scanned Aadhaar Details
+              </h2>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span className="mono" style={{ fontSize: 12, color: 'var(--text-light)' }}>
+                  Record #{lastRecord.id}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  aria-label="Close result popup"
+                  onClick={() => setShowResultPopup(false)}
+                >
+                  <X size={16} />
+                </button>
               </div>
             </div>
-          )}
 
-          {lastRecord ? (
-            <ResidentCard record={lastRecord} showContactVerifier />
-          ) : (
-            <div style={{ textAlign: 'center', padding: '56px 20px', color: 'var(--text-light)' }}>
-              <QrCode size={46} style={{ opacity: 0.3, marginBottom: 12 }} />
-              <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-muted)' }}>
-                No QR scanned yet
-              </div>
-              <div style={{ fontSize: 13, marginTop: 6, maxWidth: 340, marginInline: 'auto' }}>
-                Scan a live Aadhaar QR code, upload a screenshot from the Aadhaar app, or try a sample
-                QR under <strong>Paste / Samples</strong>.
-              </div>
+            <div className="card-body">
+              {statusNotice && (
+                <div className={`alert alert-${statusNotice.type}`}>
+                  <CheckCircle2 size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <div style={{ flex: 1 }}>
+                    <div>{statusNotice.text}</div>
+                    {statusNotice.canForceSave && lastRawPayload && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ marginTop: 8 }}
+                        onClick={() =>
+                          handleDecodedPayload(lastRawPayload, statusNotice.scanSource, true)
+                        }
+                      >
+                        <RefreshCw size={13} /> Save New Scan Entry Anyway
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <ResidentCard record={lastRecord} showContactVerifier />
             </div>
-          )}
+
+            <div className="scan-popup-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowResultPopup(false)}
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleCopyDetails}
+              >
+                {copied ? <Check size={16} /> : <Copy size={16} />}
+                {copied ? 'Copied!' : 'Copy Details'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ flex: 1 }}
+                onClick={handleScanAnother}
+              >
+                <QrCode size={16} /> Scan Another QR
+              </button>
+            </div>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }
