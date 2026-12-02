@@ -53,7 +53,7 @@ export default function App() {
               <ArrowLeft size={15} /> Back to Scanner
             </button>
           ) : (
-            <span className="badge badge-primary" style={{ alignSelf: 'flex-start' }}>
+            <span className="badge badge-primary">
               <QrCode size={13} /> Scanner Active
             </span>
           )}

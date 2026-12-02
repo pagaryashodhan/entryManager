@@ -321,7 +321,7 @@ export default function AdminPanelView() {
           className="card-header"
           style={{ flexWrap: 'wrap', gap: 12, background: 'var(--surface-subtle)' }}
         >
-          <div style={{ display: 'flex', flex: '1 1 280px', position: 'relative' }}>
+          <div style={{ display: 'flex', flex: '1 1 200px', minWidth: 0, width: '100%', position: 'relative' }}>
             <Search
               size={16}
               style={{
@@ -751,7 +751,7 @@ export default function AdminPanelView() {
                         onChange={(e) => setEditNotes(e.target.value)}
                       />
                     </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                       {!confirmDelete ? (
                         <button
                           type="button"

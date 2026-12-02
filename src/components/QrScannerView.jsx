@@ -307,7 +307,7 @@ export default function QrScannerView() {
           <h2 className="card-title">
             <QrCode size={18} color="var(--primary)" /> Scan Aadhaar QR Code
           </h2>
-          <span className="badge badge-neutral">App vCard, Secure V1–V4 &amp; XML</span>
+          <span className="badge badge-neutral">vCard · Secure · XML</span>
         </div>
 
         <div className="card-body">
