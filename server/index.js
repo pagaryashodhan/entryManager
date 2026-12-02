@@ -3,6 +3,7 @@ import cookieParser from 'cookie-parser';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import QRCode from 'qrcode';
 import {
   authenticateAdmin,
@@ -23,8 +24,8 @@ import {
   parseAadhaarQr,
 } from './aadhaarParser.js';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
-const PORT = Number(process.env.PORT) || 5000;
 const COOKIE_NAME = 'aadhaar_admin_token';
 
 app.set('trust proxy', 1);
@@ -397,7 +398,7 @@ app.get('/api/admin/export', requireAdmin, (req, res) => {
 });
 
 // Serve built frontend in production / when dist exists
-const distDir = path.resolve(process.cwd(), 'dist');
+const distDir = path.resolve(__dirname, '..', 'dist');
 if (fs.existsSync(path.join(distDir, 'index.html'))) {
   app.use(express.static(distDir));
   app.get('*', (req, res, next) => {
@@ -406,6 +407,11 @@ if (fs.existsSync(path.join(distDir, 'index.html'))) {
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`Aadhaar QR Server running on http://localhost:${PORT}`);
-});
+export { app };
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const PORT = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 5000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Aadhaar QR Server running on http://0.0.0.0:${PORT}`);
+  });
+}

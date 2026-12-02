@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_DIR = path.resolve(__dirname, '..', 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const DB_PATH = path.join(DATA_DIR, 'aadhaar_scans.db');
@@ -171,13 +173,29 @@ export function verifyPassword(password, storedHash) {
 }
 
 function seedDefaultAdmin() {
-  const username = process.env.ADMIN_USER || 'admin';
-  const password = process.env.ADMIN_PASSWORD || 'admin123';
-  const existing = db.prepare('SELECT id FROM admins WHERE username = ?').get(username);
-  if (!existing) {
-    db.prepare(
-      'INSERT INTO admins (username, password_hash, full_name, created_at) VALUES (?, ?, ?, ?)'
-    ).run(username, hashPassword(password), 'System Administrator', new Date().toISOString());
+  try {
+    const rawUser = typeof process.env.ADMIN_USER === 'string' ? process.env.ADMIN_USER.trim() : '';
+    const rawPass =
+      typeof process.env.ADMIN_PASSWORD === 'string' ? process.env.ADMIN_PASSWORD.trim() : '';
+
+    const username = rawUser && rawUser.length <= 64 ? rawUser : 'admin';
+    const password = rawPass && rawPass.length >= 4 ? rawPass : 'admin123';
+
+    if (process.env.ADMIN_USER && username === 'admin' && rawUser !== 'admin') {
+      console.warn('Invalid ADMIN_USER provided; falling back to default admin user.');
+    }
+    if (process.env.ADMIN_PASSWORD && password === 'admin123' && rawPass !== 'admin123') {
+      console.warn('Invalid or short ADMIN_PASSWORD provided; falling back to default admin password.');
+    }
+
+    const existing = db.prepare('SELECT id FROM admins WHERE username = ?').get(username);
+    if (!existing) {
+      db.prepare(
+        'INSERT INTO admins (username, password_hash, full_name, created_at) VALUES (?, ?, ?, ?)'
+      ).run(username, hashPassword(password), 'System Administrator', new Date().toISOString());
+    }
+  } catch (err) {
+    console.warn('Admin seeding warning (server will continue):', err?.message || err);
   }
 }
 
