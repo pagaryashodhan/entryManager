@@ -1,0 +1,33 @@
+# AadhaarScan Portal (`entryManager`)
+
+A mobile-responsive web application to scan Aadhaar QR codes (Aadhaar App vCard, UIDAI Secure QR V1–V4, Legacy XML, and JSON/JWT), store decoded resident details in SQLite, and manage/verify entries from an authenticated Admin Panel.
+
+## Features
+
+- **Multi-Mode QR Scanner**:
+  - **Live Camera**: Mobile and desktop webcam scanning via `html5-qrcode` and native `BarcodeDetector`.
+  - **Upload Screenshot**: Drag-and-drop or file picker with quiet-zone & contrast fallback for dense QR images and logo-overlaid Aadhaar QRs.
+  - **Paste / Test Samples**: Direct raw payload input plus built-in synthetic samples (`AADHAAR_VCARD`, `SECURE_QR_V2`, `LEGACY_XML`).
+- **Aadhaar QR Decoding**:
+  - **Aadhaar App vCard (`BEGIN:VCARD`)**: Extracts name, phone, email, address, DOB, and metadata.
+  - **UIDAI Secure QR (`V1`–`V4`)**: Base-10 BigInt → GZIP/Zlib decompression → `0xFF` delimiter parsing, SHA-256 mobile/email hash verification, 2048-bit RSA signature check, and JPEG 2000 (`.jp2`/`.j2k`) photo decoding to PNG.
+  - **Legacy XML (`<PrintLetterBarcodeData>`)** & **JSON/JWT**.
+- **SQLite Storage & Admin Panel**:
+  - Built-in `node:sqlite` database (`data/aadhaar_scans.db`) with salted `scrypt` admin authentication.
+  - Analytics strip, search & filters, verification status (`PENDING`, `VERIFIED`, `FLAGGED`), reviewer notes, mobile card view, and CSV/JSON export.
+
+## Getting Started
+
+```bash
+npm install
+npm run build
+npm start
+```
+
+For development (Express backend + Vite hot reload):
+
+```bash
+npm run dev
+```
+
+Open `http://localhost:5000` (or `http://localhost:5173` in dev mode). Default Admin Panel credentials: `admin` / `admin123` (override via `ADMIN_USER` and `ADMIN_PASSWORD` environment variables).

@@ -1,0 +1,410 @@
+import express from 'express';
+import cookieParser from 'cookie-parser';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import QRCode from 'qrcode';
+import {
+  authenticateAdmin,
+  deleteRecord,
+  deleteSession,
+  findRecordByPayloadHash,
+  getAnalytics,
+  getRecordById,
+  getSessionAdmin,
+  insertAadhaarRecord,
+  listRecords,
+  updateRecord,
+} from './db.js';
+import {
+  generateSampleLegacyXmlString,
+  generateSampleSecureQrString,
+  generateSampleVCardString,
+  parseAadhaarQr,
+} from './aadhaarParser.js';
+
+const app = express();
+const PORT = Number(process.env.PORT) || 5000;
+const COOKIE_NAME = 'aadhaar_admin_token';
+
+app.use(express.json({ limit: '5mb' }));
+app.use(cookieParser());
+
+function extractToken(req) {
+  const cookieToken = req.cookies?.[COOKIE_NAME];
+  if (cookieToken) return cookieToken;
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return null;
+}
+
+function requireAdmin(req, res, next) {
+  const token = extractToken(req);
+  const admin = getSessionAdmin(token);
+  if (!admin) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  req.admin = admin;
+  req.authToken = token;
+  next();
+}
+
+function sanitizePublicRecord(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    qr_format: row.qr_format,
+    version: row.version,
+    reference_id: row.reference_id,
+    aadhaar_last4: row.aadhaar_last4,
+    name: row.name,
+    dob: row.dob,
+    yob: row.yob,
+    gender: row.gender,
+    care_of: row.care_of,
+    house: row.house,
+    street: row.street,
+    landmark: row.landmark,
+    locality: row.locality,
+    vtc: row.vtc,
+    post_office: row.post_office,
+    sub_district: row.sub_district,
+    district: row.district,
+    state: row.state,
+    pincode: row.pincode,
+    full_address: row.full_address,
+    email_mobile_indicator: row.email_mobile_indicator,
+    email: row.email,
+    phone: row.phone,
+    has_email_hash: Boolean(row.email_hash),
+    has_mobile_hash: Boolean(row.mobile_hash),
+    photo_data_url: row.photo_data_url,
+    signature_present: Boolean(row.signature_present),
+    signature_hex_preview: row.signature_hex_preview,
+    scan_source: row.scan_source,
+    verification_status: row.verification_status,
+    notes: row.notes,
+    scanned_at: row.scanned_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function computeUidaiHash(value, lastDigit) {
+  let rounds = Number.parseInt(lastDigit, 10);
+  if (Number.isNaN(rounds) || rounds <= 1) rounds = 1;
+  let current = Buffer.from(value, 'utf8');
+  for (let i = 0; i < rounds; i++) {
+    current = crypto.createHash('sha256').update(current).digest();
+  }
+  return current.toString('hex');
+}
+
+// Health
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, timestamp: new Date().toISOString() });
+});
+
+// Auth routes
+app.post('/api/auth/login', (req, res) => {
+  const { username, password } = req.body || {};
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username and password are required' });
+  }
+  const session = authenticateAdmin(String(username).trim(), String(password));
+  if (!session) {
+    return res.status(401).json({ error: 'Invalid username or password' });
+  }
+  res.cookie(COOKIE_NAME, session.token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+    path: '/',
+  });
+  res.json({ admin: session.admin, expiresAt: session.expiresAt });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = extractToken(req);
+  if (token) deleteSession(token);
+  res.clearCookie(COOKIE_NAME, { path: '/' });
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const token = extractToken(req);
+  const admin = getSessionAdmin(token);
+  if (!admin) {
+    return res.status(401).json({ error: 'Not authenticated' });
+  }
+  res.json({ admin });
+});
+
+// Public Scanner routes
+app.post('/api/scans/decode', async (req, res) => {
+  try {
+    const { rawPayload } = req.body || {};
+    const parsed = await parseAadhaarQr(rawPayload);
+    res.json({ parsed: sanitizePublicRecord(parsed) });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Failed to decode Aadhaar QR payload' });
+  }
+});
+
+app.post('/api/scans', async (req, res) => {
+  try {
+    const { rawPayload, scanSource = 'CAMERA', allowDuplicate = false } = req.body || {};
+    const parsed = await parseAadhaarQr(rawPayload);
+
+    if (!allowDuplicate) {
+      const existing = findRecordByPayloadHash(parsed.raw_payload_hash);
+      if (existing) {
+        return res.status(200).json({
+          duplicate: true,
+          message: 'This QR payload was already scanned and stored in the database.',
+          record: sanitizePublicRecord(existing),
+        });
+      }
+    }
+
+    const saved = insertAadhaarRecord({
+      ...parsed,
+      scan_source: ['CAMERA', 'IMAGE_UPLOAD', 'MANUAL_PASTE', 'SAMPLE'].includes(scanSource)
+        ? scanSource
+        : 'CAMERA',
+      verification_status: 'PENDING',
+    });
+
+    res.status(201).json({
+      duplicate: false,
+      message: 'Aadhaar QR decoded and saved successfully.',
+      record: sanitizePublicRecord(saved),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Failed to parse and save Aadhaar QR payload' });
+  }
+});
+
+app.post('/api/scans/:id/verify-contact', (req, res) => {
+  const id = Number(req.params.id);
+  const record = getRecordById(id);
+  if (!record) {
+    return res.status(404).json({ error: 'Record not found' });
+  }
+  const { mobile, email } = req.body || {};
+  const lastDigit = record.aadhaar_last4 ? record.aadhaar_last4.slice(-1) : '1';
+  const result = {};
+
+  if (mobile && record.mobile_hash) {
+    const cleanMobile = String(mobile).trim();
+    const directSha = crypto.createHash('sha256').update(cleanMobile).digest('hex');
+    const uidaiSha = computeUidaiHash(cleanMobile, lastDigit);
+    result.mobileMatched =
+      directSha === record.mobile_hash || uidaiSha === record.mobile_hash;
+  }
+
+  if (email && record.email_hash) {
+    const cleanEmail = String(email).trim().toLowerCase();
+    const origEmail = String(email).trim();
+    const directSha = crypto.createHash('sha256').update(origEmail).digest('hex');
+    const directLower = crypto.createHash('sha256').update(cleanEmail).digest('hex');
+    const uidaiSha = computeUidaiHash(origEmail, lastDigit);
+    const uidaiLower = computeUidaiHash(cleanEmail, lastDigit);
+    result.emailMatched =
+      directSha === record.email_hash ||
+      directLower === record.email_hash ||
+      uidaiSha === record.email_hash ||
+      uidaiLower === record.email_hash;
+  }
+
+  res.json(result);
+});
+
+app.get('/api/samples', async (_req, res) => {
+  try {
+    const securePayload = generateSampleSecureQrString();
+    const legacyPayload = generateSampleLegacyXmlString();
+    const vcardPayload = generateSampleVCardString();
+
+    const [secureQrImage, legacyQrImage, vcardQrImage] = await Promise.all([
+      QRCode.toDataURL(securePayload, { width: 420, margin: 2, errorCorrectionLevel: 'L' }),
+      QRCode.toDataURL(legacyPayload, { width: 420, margin: 2, errorCorrectionLevel: 'M' }),
+      QRCode.toDataURL(vcardPayload, { width: 420, margin: 2, errorCorrectionLevel: 'H' }),
+    ]);
+
+    res.json({
+      samples: [
+        {
+          id: 'aadhaar-vcard',
+          label: 'Sample Aadhaar App vCard QR',
+          description: 'Aadhaar app selective-share vCard 3.0 payload (Name, Phone, Email)',
+          payload: vcardPayload,
+          qrImageDataUrl: vcardQrImage,
+        },
+        {
+          id: 'secure-v2',
+          label: 'Sample Secure QR (V2 Binary)',
+          description: 'UIDAI V2 base-10 GZIP-compressed payload with 0xFF delimiters & 256B signature',
+          payload: securePayload,
+          qrImageDataUrl: secureQrImage,
+        },
+        {
+          id: 'legacy-xml',
+          label: 'Sample Legacy XML QR',
+          description: 'Classic <PrintLetterBarcodeData> XML barcode payload',
+          payload: legacyPayload,
+          qrImageDataUrl: legacyQrImage,
+        },
+      ],
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to generate sample QR codes' });
+  }
+});
+
+// Protected Admin routes
+app.get('/api/admin/analytics', requireAdmin, (_req, res) => {
+  res.json(getAnalytics());
+});
+
+app.get('/api/admin/records', requireAdmin, (req, res) => {
+  const { search = '', status = 'ALL', format = 'ALL', page = 1, pageSize = 20 } = req.query;
+  const result = listRecords({ search, status, format, page, pageSize });
+  res.json({
+    ...result,
+    records: result.records.map((r) => ({
+      ...sanitizePublicRecord(r),
+      raw_payload_hash: r.raw_payload_hash,
+    })),
+  });
+});
+
+app.get('/api/admin/records/:id', requireAdmin, (req, res) => {
+  const record = getRecordById(Number(req.params.id));
+  if (!record) {
+    return res.status(404).json({ error: 'Record not found' });
+  }
+  res.json({ record });
+});
+
+app.patch('/api/admin/records/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const { verification_status, notes } = req.body || {};
+  if (
+    verification_status !== undefined &&
+    !['PENDING', 'VERIFIED', 'FLAGGED'].includes(verification_status)
+  ) {
+    return res.status(400).json({ error: 'Invalid verification_status' });
+  }
+
+  const updated = updateRecord(id, { verification_status, notes });
+  if (!updated) {
+    return res.status(404).json({ error: 'Record not found' });
+  }
+  res.json({ record: updated });
+});
+
+app.delete('/api/admin/records/:id', requireAdmin, (req, res) => {
+  const deleted = deleteRecord(Number(req.params.id));
+  if (!deleted) {
+    return res.status(404).json({ error: 'Record not found' });
+  }
+  res.json({ ok: true });
+});
+
+function escapeCsvCell(val) {
+  if (val === null || val === undefined) return '';
+  const str = String(val);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+app.get('/api/admin/export', requireAdmin, (req, res) => {
+  const { format = 'csv', search = '', status = 'ALL', qrFormat = 'ALL' } = req.query;
+  const { records } = listRecords({
+    search,
+    status,
+    format: qrFormat,
+    page: 1,
+    pageSize: 500,
+  });
+
+  if (format === 'json') {
+    const clean = records.map(sanitizePublicRecord);
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', 'attachment; filename="aadhaar-records.json"');
+    return res.send(JSON.stringify(clean, null, 2));
+  }
+
+  const headers = [
+    'ID',
+    'Name',
+    'Phone',
+    'Email',
+    'Reference ID',
+    'Aadhaar Last 4',
+    'DOB',
+    'Gender',
+    'Care Of',
+    'Full Address',
+    'District',
+    'State',
+    'Pincode',
+    'QR Format',
+    'Scan Source',
+    'Verification Status',
+    'Signature Present',
+    'Notes',
+    'Scanned At',
+  ];
+
+  const lines = [headers.join(',')];
+  for (const r of records) {
+    lines.push(
+      [
+        r.id,
+        r.name,
+        r.phone,
+        r.email,
+        r.reference_id,
+        r.aadhaar_last4,
+        r.dob || r.yob,
+        r.gender,
+        r.care_of,
+        r.full_address,
+        r.district,
+        r.state,
+        r.pincode,
+        r.qr_format,
+        r.scan_source,
+        r.verification_status,
+        r.signature_present ? 'Yes' : 'No',
+        r.notes,
+        r.scanned_at,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="aadhaar-records.csv"');
+  res.send(lines.join('\r\n'));
+});
+
+// Serve built frontend in production / when dist exists
+const distDir = path.resolve(process.cwd(), 'dist');
+if (fs.existsSync(path.join(distDir, 'index.html'))) {
+  app.use(express.static(distDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
+app.listen(PORT, () => {
+  console.log(`Aadhaar QR Server running on http://localhost:${PORT}`);
+});
