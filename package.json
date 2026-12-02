@@ -2,7 +2,6 @@
   "name": "aadhar-qr-portal",
   "version": "1.0.0",
   "private": true,
-  "type": "module",
   "main": "server.js",
   "engines": {
     "node": ">=20.0.0"

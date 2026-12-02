@@ -1,8 +1,8 @@
-import zlib from 'node:zlib';
-import crypto from 'node:crypto';
-import { encode as encodePng } from 'fast-png';
+const zlib = require('node:zlib');
+const crypto = require('node:crypto');
 
 let openJpegModulePromise = null;
+let fastPngPromise = null;
 
 async function getOpenJpegModule() {
   if (!openJpegModulePromise) {
@@ -14,11 +14,18 @@ async function getOpenJpegModule() {
   return openJpegModulePromise;
 }
 
+async function getEncodePng() {
+  if (!fastPngPromise) {
+    fastPngPromise = import('fast-png').then((m) => m.encode);
+  }
+  return fastPngPromise;
+}
+
 /**
  * Converts a JPEG 2000 (.jp2 / .j2k) buffer to a PNG data URL when possible.
  * Returns null gracefully if the buffer is empty or not a decodable image.
  */
-export async function convertPhotoBytesToDataUrl(photoBytes) {
+async function convertPhotoBytesToDataUrl(photoBytes) {
   if (!photoBytes || photoBytes.length < 16) return null;
 
   // Check if it's already standard JPEG or PNG
@@ -88,6 +95,7 @@ export async function convertPhotoBytesToDataUrl(photoBytes) {
         return null;
       }
 
+      const encodePng = await getEncodePng();
       const pngBytes = encodePng({
         width,
         height,
@@ -539,7 +547,7 @@ function parseVCardQr(rawString) {
   };
 }
 
-export async function parseAadhaarQr(rawPayload) {
+async function parseAadhaarQr(rawPayload) {
   if (typeof rawPayload !== 'string' || !rawPayload.trim()) {
     throw new Error('QR payload is empty');
   }
@@ -572,7 +580,7 @@ export async function parseAadhaarQr(rawPayload) {
 /**
  * Generates a realistic synthetic UIDAI V2 Secure QR Base-10 payload for local testing/demo.
  */
-export function generateSampleSecureQrString({
+function generateSampleSecureQrString({
   referenceId = '482912022026131500123',
   name = 'Aarav Sharma',
   dob = '14-08-1996',
@@ -622,11 +630,11 @@ export function generateSampleSecureQrString({
   return BigInt(`0x${hex}`).toString(10);
 }
 
-export function generateSampleLegacyXmlString() {
+function generateSampleLegacyXmlString() {
   return `<PrintLetterBarcodeData uid="999988887777" name="Priya Nair" gender="F" yob="1994" co="D/O Krishnan Nair" house="18/B" street="Marine Drive" lm="Opposite Sea View Park" loc="Ernakulam" vtc="Kochi" po="Kochi HO" dist="Ernakulam" subdist="Kanayannur" state="Kerala" pc="682011" dob="22/05/1994"/>`;
 }
 
-export function generateSampleVCardString() {
+function generateSampleVCardString() {
   return [
     'BEGIN:VCARD',
     'VERSION:3.0',
@@ -637,3 +645,11 @@ export function generateSampleVCardString() {
     'END:VCARD',
   ].join('\n');
 }
+
+module.exports = {
+  convertPhotoBytesToDataUrl,
+  parseAadhaarQr,
+  generateSampleSecureQrString,
+  generateSampleLegacyXmlString,
+  generateSampleVCardString,
+};

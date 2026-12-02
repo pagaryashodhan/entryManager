@@ -1,11 +1,11 @@
-import express from 'express';
-import cookieParser from 'cookie-parser';
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import QRCode from 'qrcode';
-import {
+const express = require('express');
+const cookieParser = require('cookie-parser');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const QRCode = require('qrcode');
+const {
+  ensureDbReady,
   authenticateAdmin,
   deleteRecord,
   deleteSession,
@@ -16,21 +16,36 @@ import {
   insertAadhaarRecord,
   listRecords,
   updateRecord,
-} from './db.js';
-import {
+} = require('./db.js');
+const {
   generateSampleLegacyXmlString,
   generateSampleSecureQrString,
   generateSampleVCardString,
   parseAadhaarQr,
-} from './aadhaarParser.js';
+} = require('./aadhaarParser.js');
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const COOKIE_NAME = 'aadhaar_admin_token';
 
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '5mb' }));
 app.use(cookieParser());
+
+// Health check responds immediately
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, timestamp: new Date().toISOString() });
+});
+
+// Ensure SQLite database is ready before handling API routes
+app.use('/api', async (_req, res, next) => {
+  try {
+    await ensureDbReady();
+    next();
+  } catch (err) {
+    console.error('Database initialization error:', err);
+    res.status(500).json({ error: 'Database initialization failed' });
+  }
+});
 
 function extractToken(req) {
   const cookieToken = req.cookies?.[COOKIE_NAME];
@@ -102,11 +117,6 @@ function computeUidaiHash(value, lastDigit) {
   }
   return current.toString('hex');
 }
-
-// Health
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, timestamp: new Date().toISOString() });
-});
 
 // Auth routes
 app.post('/api/auth/login', (req, res) => {
@@ -405,13 +415,20 @@ if (fs.existsSync(path.join(distDir, 'index.html'))) {
     if (req.path.startsWith('/api/')) return next();
     res.sendFile(path.join(distDir, 'index.html'));
   });
+} else {
+  app.get('/', (_req, res) => {
+    res
+      .status(200)
+      .send('AadhaarScan API is running, but frontend dist/ is not built yet. Run "npm run build".');
+  });
 }
 
-export { app };
-
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (require.main === module) {
   const PORT = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 5000;
+  ensureDbReady().catch((err) => console.error('Initial DB setup warning:', err));
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Aadhaar QR Server running on http://0.0.0.0:${PORT}`);
   });
 }
+
+module.exports = { app, ensureDbReady };

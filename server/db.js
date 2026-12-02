@@ -1,89 +1,29 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.resolve(__dirname, '..', 'data');
-fs.mkdirSync(DATA_DIR, { recursive: true });
+function resolveWritableDbPath() {
+  const candidates = [
+    path.resolve(__dirname, '..', 'data'),
+    path.join(os.tmpdir(), 'aadhaar-qr-data'),
+  ];
 
-const DB_PATH = path.join(DATA_DIR, 'aadhaar_scans.db');
-
-async function openDatabase() {
-  try {
-    const sqliteMod = await import('node:sqlite');
-    if (sqliteMod?.DatabaseSync) {
-      return new sqliteMod.DatabaseSync(DB_PATH);
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const testFile = path.join(dir, '.write_test');
+      fs.writeFileSync(testFile, 'ok');
+      fs.unlinkSync(testFile);
+      return path.join(dir, 'aadhaar_scans.db');
+    } catch {
+      // Try next directory
     }
-  } catch {
-    // Fallback to sql.js WASM SQLite on Node versions without unflagged node:sqlite
   }
-
-  const { default: initSqlJs } = await import('sql.js');
-  const SQL = await initSqlJs();
-  const initialData = fs.existsSync(DB_PATH) ? fs.readFileSync(DB_PATH) : undefined;
-  const sqlDb = initialData ? new SQL.Database(initialData) : new SQL.Database();
-
-  const persist = () => {
-    const data = sqlDb.export();
-    fs.writeFileSync(DB_PATH, Buffer.from(data));
-  };
-
-  return {
-    exec(sql) {
-      sqlDb.run(sql);
-      persist();
-    },
-    prepare(sql) {
-      return {
-        get(...params) {
-          const clean = params.map((v) => (v === undefined ? null : v));
-          const stmt = sqlDb.prepare(sql);
-          try {
-            stmt.bind(clean);
-            if (!stmt.step()) return undefined;
-            return stmt.getAsObject();
-          } finally {
-            stmt.free();
-          }
-        },
-        all(...params) {
-          const clean = params.map((v) => (v === undefined ? null : v));
-          const stmt = sqlDb.prepare(sql);
-          const rows = [];
-          try {
-            stmt.bind(clean);
-            while (stmt.step()) {
-              rows.push(stmt.getAsObject());
-            }
-            return rows;
-          } finally {
-            stmt.free();
-          }
-        },
-        run(...params) {
-          const clean = params.map((v) => (v === undefined ? null : v));
-          const stmt = sqlDb.prepare(sql);
-          try {
-            stmt.run(clean);
-          } finally {
-            stmt.free();
-          }
-          const changes = sqlDb.getRowsModified();
-          const lastIdRes = sqlDb.exec('SELECT last_insert_rowid() AS id');
-          const lastInsertRowid = lastIdRes?.[0]?.values?.[0]?.[0] ?? 0;
-          persist();
-          return { lastInsertRowid, changes };
-        },
-      };
-    },
-  };
+  return null; // In-memory fallback
 }
 
-const db = await openDatabase();
-
-db.exec(`
-  PRAGMA journal_mode = WAL;
+const SCHEMA_SQL = `
   PRAGMA foreign_keys = ON;
 
   CREATE TABLE IF NOT EXISTS admins (
@@ -145,25 +85,17 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_records_status ON aadhaar_records(verification_status);
   CREATE INDEX IF NOT EXISTS idx_records_hash ON aadhaar_records(raw_payload_hash);
   CREATE INDEX IF NOT EXISTS idx_records_name ON aadhaar_records(name);
-`);
+`;
 
-// Safe migration for existing databases created before email/phone columns
-const existingCols = new Set(
-  db.prepare('PRAGMA table_info(aadhaar_records)').all().map((c) => c.name)
-);
-if (!existingCols.has('email')) {
-  db.exec('ALTER TABLE aadhaar_records ADD COLUMN email TEXT');
-}
-if (!existingCols.has('phone')) {
-  db.exec('ALTER TABLE aadhaar_records ADD COLUMN phone TEXT');
-}
+let dbInstance = null;
+let initPromise = null;
 
-export function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
   return `${salt}:${derived}`;
 }
 
-export function verifyPassword(password, storedHash) {
+function verifyPassword(password, storedHash) {
   const [salt, keyHex] = String(storedHash).split(':');
   if (!salt || !keyHex) return false;
   const derived = crypto.scryptSync(password, salt, 64);
@@ -172,7 +104,19 @@ export function verifyPassword(password, storedHash) {
   return crypto.timingSafeEqual(derived, keyBuf);
 }
 
-function seedDefaultAdmin() {
+function applySchemaAndSeed(db) {
+  db.exec(SCHEMA_SQL);
+
+  const existingCols = new Set(
+    db.prepare('PRAGMA table_info(aadhaar_records)').all().map((c) => c.name)
+  );
+  if (!existingCols.has('email')) {
+    db.exec('ALTER TABLE aadhaar_records ADD COLUMN email TEXT');
+  }
+  if (!existingCols.has('phone')) {
+    db.exec('ALTER TABLE aadhaar_records ADD COLUMN phone TEXT');
+  }
+
   try {
     const rawUser = typeof process.env.ADMIN_USER === 'string' ? process.env.ADMIN_USER.trim() : '';
     const rawPass =
@@ -199,9 +143,124 @@ function seedDefaultAdmin() {
   }
 }
 
-seedDefaultAdmin();
+async function openDatabase() {
+  const dbPath = resolveWritableDbPath();
 
-export function authenticateAdmin(username, password) {
+  // Attempt built-in node:sqlite first
+  if (dbPath) {
+    try {
+      const sqliteMod = require('node:sqlite');
+      if (sqliteMod?.DatabaseSync) {
+        const nativeDb = new sqliteMod.DatabaseSync(dbPath);
+        applySchemaAndSeed(nativeDb);
+        return nativeDb;
+      }
+    } catch {
+      // Fall back to sql.js WASM SQLite
+    }
+  }
+
+  const initSqlJs = require('sql.js');
+  const SQL = await initSqlJs();
+  let initialData;
+  if (dbPath && fs.existsSync(dbPath)) {
+    try {
+      initialData = fs.readFileSync(dbPath);
+    } catch {
+      initialData = undefined;
+    }
+  }
+  const sqlDb = initialData ? new SQL.Database(initialData) : new SQL.Database();
+
+  const persist = () => {
+    if (!dbPath) return;
+    try {
+      const data = sqlDb.export();
+      fs.writeFileSync(dbPath, Buffer.from(data));
+    } catch {
+      // Continue in memory if disk write fails
+    }
+  };
+
+  const wrapped = {
+    exec(sql) {
+      sqlDb.run(sql);
+      persist();
+    },
+    prepare(sql) {
+      return {
+        get(...params) {
+          const clean = params.map((v) => (v === undefined ? null : v));
+          const stmt = sqlDb.prepare(sql);
+          try {
+            stmt.bind(clean);
+            if (!stmt.step()) return undefined;
+            return stmt.getAsObject();
+          } finally {
+            stmt.free();
+          }
+        },
+        all(...params) {
+          const clean = params.map((v) => (v === undefined ? null : v));
+          const stmt = sqlDb.prepare(sql);
+          const rows = [];
+          try {
+            stmt.bind(clean);
+            while (stmt.step()) {
+              rows.push(stmt.getAsObject());
+            }
+            return rows;
+          } finally {
+            stmt.free();
+          }
+        },
+        run(...params) {
+          const clean = params.map((v) => (v === undefined ? null : v));
+          const stmt = sqlDb.prepare(sql);
+          try {
+            stmt.run(clean);
+          } finally {
+            stmt.free();
+          }
+          const changes = sqlDb.getRowsModified();
+          const lastIdRes = sqlDb.exec('SELECT last_insert_rowid() AS id');
+          const lastInsertRowid = lastIdRes?.[0]?.values?.[0]?.[0] ?? 0;
+          persist();
+          return { lastInsertRowid, changes };
+        },
+      };
+    },
+  };
+
+  applySchemaAndSeed(wrapped);
+  return wrapped;
+}
+
+async function ensureDbReady() {
+  if (dbInstance) return dbInstance;
+  if (!initPromise) {
+    initPromise = openDatabase()
+      .then((db) => {
+        dbInstance = db;
+        return db;
+      })
+      .catch((err) => {
+        initPromise = null;
+        throw err;
+      });
+  }
+  return initPromise;
+}
+
+function getDb() {
+  if (!dbInstance) {
+    throw new Error('Database not initialized yet');
+  }
+  return dbInstance;
+}
+
+function authenticateAdmin(username, password) {
+  const db = getDb();
   const admin = db
     .prepare('SELECT id, username, password_hash, full_name FROM admins WHERE username = ?')
     .get(username);
@@ -226,8 +285,9 @@ export function authenticateAdmin(username, password) {
   };
 }
 
-export function getSessionAdmin(token) {
+function getSessionAdmin(token) {
   if (!token) return null;
+  const db = getDb();
   const row = db
     .prepare(
       `SELECT s.token, s.expires_at, a.id, a.username, a.full_name
@@ -248,18 +308,23 @@ export function getSessionAdmin(token) {
   };
 }
 
-export function deleteSession(token) {
+function deleteSession(token) {
   if (!token) return;
-  db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+  getDb().prepare('DELETE FROM sessions WHERE token = ?').run(token);
 }
 
-export function findRecordByPayloadHash(hash) {
-  return db
+function findRecordByPayloadHash(hash) {
+  return getDb()
     .prepare('SELECT * FROM aadhaar_records WHERE raw_payload_hash = ? ORDER BY id DESC LIMIT 1')
     .get(hash);
 }
 
-export function insertAadhaarRecord(record) {
+function getRecordById(id) {
+  return getDb().prepare('SELECT * FROM aadhaar_records WHERE id = ?').get(id);
+}
+
+function insertAadhaarRecord(record) {
+  const db = getDb();
   const now = new Date().toISOString();
   const stmt = db.prepare(`
     INSERT INTO aadhaar_records (
@@ -320,11 +385,8 @@ export function insertAadhaarRecord(record) {
   return getRecordById(result.lastInsertRowid);
 }
 
-export function getRecordById(id) {
-  return db.prepare('SELECT * FROM aadhaar_records WHERE id = ?').get(id);
-}
-
-export function listRecords({ search = '', status = 'ALL', format = 'ALL', page = 1, pageSize = 20 }) {
+function listRecords({ search = '', status = 'ALL', format = 'ALL', page = 1, pageSize = 20 }) {
+  const db = getDb();
   const conditions = [];
   const params = [];
 
@@ -384,7 +446,8 @@ export function listRecords({ search = '', status = 'ALL', format = 'ALL', page 
   };
 }
 
-export function getAnalytics() {
+function getAnalytics() {
+  const db = getDb();
   const summary = db
     .prepare(`
       SELECT
@@ -421,7 +484,7 @@ export function getAnalytics() {
   };
 }
 
-export function updateRecord(id, { verification_status, notes }) {
+function updateRecord(id, { verification_status, notes }) {
   const existing = getRecordById(id);
   if (!existing) return null;
 
@@ -429,18 +492,34 @@ export function updateRecord(id, { verification_status, notes }) {
   const nextNotes = notes !== undefined ? notes : existing.notes;
   const now = new Date().toISOString();
 
-  db.prepare(
-    `UPDATE aadhaar_records
-     SET verification_status = ?, notes = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(nextStatus, nextNotes, now, id);
+  getDb()
+    .prepare(
+      `UPDATE aadhaar_records
+       SET verification_status = ?, notes = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .run(nextStatus, nextNotes, now, id);
 
   return getRecordById(id);
 }
 
-export function deleteRecord(id) {
-  const result = db.prepare('DELETE FROM aadhaar_records WHERE id = ?').run(id);
+function deleteRecord(id) {
+  const result = getDb().prepare('DELETE FROM aadhaar_records WHERE id = ?').run(id);
   return result.changes > 0;
 }
 
-export default db;
+module.exports = {
+  ensureDbReady,
+  hashPassword,
+  verifyPassword,
+  authenticateAdmin,
+  getSessionAdmin,
+  deleteSession,
+  findRecordByPayloadHash,
+  insertAadhaarRecord,
+  getRecordById,
+  listRecords,
+  getAnalytics,
+  updateRecord,
+  deleteRecord,
+};
