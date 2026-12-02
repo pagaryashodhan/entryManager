@@ -3,15 +3,21 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
-    "dev": "concurrently \"node --watch server/index.js\" \"vite\"",
-    "dev:server": "node --watch server/index.js",
+    "dev": "concurrently \"node --watch server.js\" \"vite\"",
+    "dev:server": "node --watch server.js",
     "dev:client": "vite",
     "build": "vite build",
-    "start": "node server/index.js"
+    "postinstall": "vite build",
+    "start": "node server.js"
   },
   "dependencies": {
     "@cornerstonejs/codec-openjpeg": "^1.2.4",
+    "@vitejs/plugin-react": "^4.3.4",
     "cookie-parser": "^1.4.7",
     "express": "^4.21.2",
     "fast-png": "^6.4.0",
@@ -19,11 +25,11 @@
     "lucide-react": "^0.475.0",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "sql.js": "^1.17.0",
+    "vite": "^6.1.0"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "^4.3.4",
-    "concurrently": "^9.1.2",
-    "vite": "^6.1.0"
+    "concurrently": "^9.1.2"
   }
 }

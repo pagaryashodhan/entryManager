@@ -1,4 +1,3 @@
-import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,7 +6,79 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const DB_PATH = path.join(DATA_DIR, 'aadhaar_scans.db');
-const db = new DatabaseSync(DB_PATH);
+
+async function openDatabase() {
+  try {
+    const sqliteMod = await import('node:sqlite');
+    if (sqliteMod?.DatabaseSync) {
+      return new sqliteMod.DatabaseSync(DB_PATH);
+    }
+  } catch {
+    // Fallback to sql.js WASM SQLite on Node versions without unflagged node:sqlite
+  }
+
+  const { default: initSqlJs } = await import('sql.js');
+  const SQL = await initSqlJs();
+  const initialData = fs.existsSync(DB_PATH) ? fs.readFileSync(DB_PATH) : undefined;
+  const sqlDb = initialData ? new SQL.Database(initialData) : new SQL.Database();
+
+  const persist = () => {
+    const data = sqlDb.export();
+    fs.writeFileSync(DB_PATH, Buffer.from(data));
+  };
+
+  return {
+    exec(sql) {
+      sqlDb.run(sql);
+      persist();
+    },
+    prepare(sql) {
+      return {
+        get(...params) {
+          const clean = params.map((v) => (v === undefined ? null : v));
+          const stmt = sqlDb.prepare(sql);
+          try {
+            stmt.bind(clean);
+            if (!stmt.step()) return undefined;
+            return stmt.getAsObject();
+          } finally {
+            stmt.free();
+          }
+        },
+        all(...params) {
+          const clean = params.map((v) => (v === undefined ? null : v));
+          const stmt = sqlDb.prepare(sql);
+          const rows = [];
+          try {
+            stmt.bind(clean);
+            while (stmt.step()) {
+              rows.push(stmt.getAsObject());
+            }
+            return rows;
+          } finally {
+            stmt.free();
+          }
+        },
+        run(...params) {
+          const clean = params.map((v) => (v === undefined ? null : v));
+          const stmt = sqlDb.prepare(sql);
+          try {
+            stmt.run(clean);
+          } finally {
+            stmt.free();
+          }
+          const changes = sqlDb.getRowsModified();
+          const lastIdRes = sqlDb.exec('SELECT last_insert_rowid() AS id');
+          const lastInsertRowid = lastIdRes?.[0]?.values?.[0]?.[0] ?? 0;
+          persist();
+          return { lastInsertRowid, changes };
+        },
+      };
+    },
+  };
+}
+
+const db = await openDatabase();
 
 db.exec(`
   PRAGMA journal_mode = WAL;

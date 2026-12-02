@@ -27,6 +27,7 @@ const app = express();
 const PORT = Number(process.env.PORT) || 5000;
 const COOKIE_NAME = 'aadhaar_admin_token';
 
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '5mb' }));
 app.use(cookieParser());
 
